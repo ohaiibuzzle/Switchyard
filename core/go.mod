@@ -6,13 +6,13 @@ require (
 	github.com/AdguardTeam/dnsproxy v0.86.0
 	github.com/ameshkov/dnsstamps v1.0.3
 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
-	github.com/miekg/dns v1.1.73
+	github.com/miekg/dns v1.1.74
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e
-	tailscale.com v1.106.1
+	tailscale.com v1.106.3
 )
 
 require (
