@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "snf.app"
     compileSdk = 37
+    compileSdkMinor = 1
     defaultConfig {
         applicationId = "dev.ohaiibuzzle.switchyard"
         minSdk = 29 // getConnectionOwnerUid
