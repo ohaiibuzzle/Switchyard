@@ -136,6 +136,7 @@ class FilterVpnService : VpnService(), snf.core.Callback {
         val b = Builder()
             .setSession(getString(R.string.app_name))
             .setMtu(MTU)
+            .setMetered(false) // otherwise always metered; false inherits it from the underlying network
             .addAddress("10.111.0.1", 32)
             .routes("0.0.0.0/0", skip)
             .addDnsServer("10.111.0.2") // any :53 is intercepted; this is just what apps are told
