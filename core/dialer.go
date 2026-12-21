@@ -2,6 +2,7 @@ package core
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -33,11 +34,30 @@ func newDialer(raw string) (dialFunc, error) {
 			p, _ := u.User.Password()
 			auth = &proxy.Auth{User: u.User.Username(), Password: p}
 		}
-		d, err := proxy.SOCKS5("tcp", u.Host, auth, netDialer)
+		d, err := proxy.SOCKS5("tcp", u.Host, auth, nil)
 		if err != nil {
 			return nil, err
 		}
-		return func(a string) (net.Conn, error) { return d.Dial("tcp", a) }, nil
+		// DialContext wraps the socket and hides CloseWrite.
+		socks, ok := d.(interface {
+			DialWithConn(context.Context, net.Conn, string, string) (net.Addr, error)
+		})
+		if !ok {
+			return nil, fmt.Errorf("proxy: SOCKS5 dialer lacks DialWithConn")
+		}
+		return func(a string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), netDialer.Timeout)
+			defer cancel()
+			c, err := netDialer.DialContext(ctx, "tcp", u.Host)
+			if err != nil {
+				return nil, err
+			}
+			if _, err = socks.DialWithConn(ctx, c, "tcp", a); err != nil {
+				c.Close()
+				return nil, err
+			}
+			return c, nil
+		}, nil
 	case "http":
 		return func(a string) (net.Conn, error) { return httpConnect(u, a) }, nil
 	}
@@ -70,14 +90,28 @@ func httpConnect(u *url.URL, addr string) (net.Conn, error) {
 		return nil, fmt.Errorf("proxy CONNECT %s: %s", addr, resp.Status)
 	}
 	c.SetDeadline(time.Time{})
+	return proxyStream(c, br)
+}
+
+func proxyStream(c net.Conn, br *bufio.Reader) (net.Conn, error) {
 	if br.Buffered() > 0 { // server spoke first through the tunnel; don't lose those bytes
-		return &bufConn{c, br}, nil
+		tcp, ok := c.(halfCloseConn)
+		if !ok {
+			c.Close()
+			return nil, fmt.Errorf("proxy CONNECT: unexpected socket %T", c)
+		}
+		return &bufConn{tcp, br}, nil
 	}
 	return c, nil
 }
 
-type bufConn struct {
+type halfCloseConn interface {
 	net.Conn
+	CloseWrite() error
+}
+
+type bufConn struct {
+	halfCloseConn
 	r *bufio.Reader
 }
 

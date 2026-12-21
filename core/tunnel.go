@@ -5,6 +5,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -47,6 +48,7 @@ func Start(fd, mtu int, cfg string, c Callback) error {
 	mu.Lock()
 	defer mu.Unlock()
 	if stk != nil {
+		unix.Close(fd)
 		return errors.New("already running")
 	}
 	cb.Store(&c)
@@ -54,6 +56,7 @@ func Start(fd, mtu int, cfg string, c Callback) error {
 	started := false
 	defer func() {
 		if !started { // Stop() skips cleanup while stk is nil, so undo what newState brought up, even if it failed
+			unix.Close(fd)
 			if s != nil {
 				s.up.Close()
 			}
@@ -77,8 +80,8 @@ func Start(fd, mtu int, cfg string, c Callback) error {
 	})
 	sack := tcpip.TCPSACKEnabled(true)
 	st.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
-	if e := st.CreateNIC(1, ep); e != nil {
-		return fmt.Errorf("nic: %v", e)
+	if err := attachTun(st, ep); err != nil {
+		return err
 	}
 	// Accept packets for any destination and reply from it: we impersonate the whole internet.
 	st.SetPromiscuousMode(1, true)
@@ -90,6 +93,18 @@ func Start(fd, mtu int, cfg string, c Callback) error {
 	stk, tun = st, fd
 	started = true
 	logf("started, upstream %s", s.cfg.DNSUpstream)
+	return nil
+}
+
+func attachTun(st *stack.Stack, ep stack.LinkEndpoint) error {
+	if e := st.CreateNIC(1, ep); e != nil {
+		// CreateNIC can fail before registration or while enabling the registered NIC.
+		if _, duplicate := e.(*tcpip.ErrDuplicateNICID); duplicate || !st.HasNIC(1) {
+			ep.Close()
+		}
+		st.Destroy()
+		return fmt.Errorf("nic: %v", e)
+	}
 	return nil
 }
 
@@ -115,8 +130,7 @@ func Stop() {
 	if stk == nil {
 		return
 	}
-	stk.Close()
-	stk.Wait()
+	stk.Destroy()
 	unix.Close(tun) // fdbased doesn't own the fd
 	stk = nil
 	swap(nil)
@@ -139,7 +153,7 @@ func addrPort(a tcpip.Address, p uint16) netip.AddrPort {
 // verdict returns the owning uid and, if the flow must be dropped, why (else "").
 func verdict(s *state, proto int, src, dst netip.AddrPort) (int, string) {
 	uid := -1
-	if c := cb.Load(); c != nil {
+	if c := cb.Load(); c != nil && s.needsUID(dst.Port()) {
 		uid = (*c).UidFor(proto, src.Addr().String(), int(src.Port()), dst.Addr().String(), int(dst.Port()))
 	}
 	why := ""
@@ -224,18 +238,18 @@ func onUDP(r *udp.ForwarderRequest) bool {
 	if e != nil {
 		return true
 	}
-	go handleUDP(s, gonet.NewUDPConn(&wq, ep), src, dst)
+	go handleUDP(s, &udpFlow{gonet.NewUDPConn(&wq, ep), ep, &wq}, src, dst)
 	return true
 }
 
-func handleUDP(s *state, c *gonet.UDPConn, src, dst netip.AddrPort) {
+func handleUDP(s *state, c *udpFlow, src, dst netip.AddrPort) {
 	defer c.Close()
 	uid, why := verdict(s, unix.IPPROTO_UDP, src, dst)
 	switch {
 	case why != "":
 		// Swallow the flow until it goes quiet, so retransmits hit this endpoint
 		// instead of the forwarder (one lookup and one log event per flow).
-		pump(c, func([]byte) {})
+		c.receive(nil)
 	case dst.Port() == 53:
 		serveDNSUDP(c, uid)
 	default:
@@ -295,21 +309,47 @@ func serveDNSTCP(c net.Conn, uid int) {
 
 const udpIdle = 60 * time.Second
 
-// pump hands each datagram from src to f until src errors or idles out; f must copy what it keeps.
-func pump(src net.Conn, f func([]byte)) {
-	buf := make([]byte, 65535)
+type udpFlow struct {
+	*gonet.UDPConn
+	ep tcpip.Endpoint
+	wq *waiter.Queue
+}
+
+// Read directly into a growing buffer so small datagrams stay small without truncating large ones.
+func (c *udpFlow) receive(f func([]byte)) {
+	entry, ready := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventErr)
+	c.wq.EventRegister(&entry)
+	defer c.wq.EventUnregister(&entry)
+	timer := time.NewTimer(udpIdle)
+	defer timer.Stop()
+	var buf bytes.Buffer
+	dst := io.Discard
+	if f != nil {
+		dst = &buf
+	}
 	for {
-		src.SetReadDeadline(time.Now().Add(udpIdle))
-		n, err := src.Read(buf)
+		buf.Reset()
+		_, err := c.ep.Read(dst, tcpip.ReadOptions{})
+		if _, blocked := err.(*tcpip.ErrWouldBlock); blocked {
+			timer.Reset(udpIdle)
+			select {
+			case <-ready:
+				continue
+			case <-timer.C:
+				return
+			}
+		}
 		if err != nil {
 			return
 		}
-		f(buf[:n])
+		if f != nil {
+			f(buf.Bytes())
+		}
 	}
 }
 
-func serveDNSUDP(c net.Conn, uid int) {
-	pump(c, func(q []byte) {
+func serveDNSUDP(c *udpFlow, uid int) {
+	c.receive(func(q []byte) {
 		q = append([]byte(nil), q...)
 		go func() {
 			if a := resolve(q, uid); a != nil {
@@ -319,7 +359,7 @@ func serveDNSUDP(c net.Conn, uid int) {
 	})
 }
 
-func forwardUDP(s *state, c *gonet.UDPConn, uid int, dst netip.AddrPort) {
+func forwardUDP(s *state, c *udpFlow, uid int, dst netip.AddrPort) {
 	// shortcut: with a proxy UDP still goes direct (no SOCKS5 UDP ASSOCIATE); WireGuard does carry UDP.
 	var out net.Conn
 	var err error
@@ -342,10 +382,63 @@ func forwardUDP(s *state, c *gonet.UDPConn, uid int, dst netip.AddrPort) {
 		fakeUDP(out, s.cfg.FakeTTL) // the app's first datagram is already waiting, so this goes ahead of it
 	}
 	go func() {
-		pump(out, func(b []byte) { c.Write(b) })
-		c.Close()
+		defer c.Close()
+		if sock, ok := out.(*net.UDPConn); ok {
+			directReplies(sock, c)
+			return
+		}
+		// Tunnel sockets expose only blocking reads, so reserve space for a whole datagram.
+		buf := make([]byte, 65535)
+		for {
+			out.SetReadDeadline(time.Now().Add(udpIdle))
+			n, err := out.Read(buf)
+			if err != nil {
+				return
+			}
+			c.Write(buf[:n])
+		}
 	}()
-	pump(c, func(b []byte) { out.Write(b) })
+	c.receive(func(b []byte) { out.Write(b) })
+}
+
+var replyBuffers = sync.Pool{New: func() any { return new([65535]byte) }}
+
+func directReplies(sock *net.UDPConn, dst io.Writer) {
+	raw, err := sock.SyscallConn()
+	if err != nil {
+		return
+	}
+	var buf *[65535]byte
+	var n int
+	read := func(fd uintptr) bool {
+		buf = replyBuffers.Get().(*[65535]byte)
+		for {
+			n, _, err = unix.Recvfrom(int(fd), buf[:], unix.MSG_DONTWAIT)
+			if err != unix.EINTR {
+				break
+			}
+		}
+		if err == unix.EAGAIN {
+			// Release the buffer before the runtime parks this idle socket.
+			replyBuffers.Put(buf)
+			buf = nil
+			return false
+		}
+		return true
+	}
+	for {
+		sock.SetReadDeadline(time.Now().Add(udpIdle))
+		if raw.Read(read) != nil {
+			return
+		}
+		if err != nil {
+			replyBuffers.Put(buf)
+			return
+		}
+		dst.Write(buf[:n])
+		replyBuffers.Put(buf)
+		buf = nil
+	}
 }
 
 func forwardTCP(s *state, c *gonet.TCPConn, out net.Conn, dst netip.AddrPort) {
@@ -374,7 +467,7 @@ func forwardTCP(s *state, c *gonet.TCPConn, out net.Conn, dst netip.AddrPort) {
 		return
 	}
 	io.Copy(out, c)
-	if tc, ok := out.(interface{ CloseWrite() error }); ok {
+	if tc, ok := out.(halfCloseConn); ok {
 		tc.CloseWrite()
 	}
 	<-done

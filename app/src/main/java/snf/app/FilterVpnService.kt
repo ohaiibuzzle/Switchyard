@@ -109,9 +109,10 @@ class FilterVpnService : VpnService(), snf.core.Callback {
     private fun launch() {
         val settings = Settings.of(this)
         try {
+            val config = settings.configJson()
             val pfd = establish(settings)
             if (running) snf.core.Core.stop()
-            snf.core.Core.start(pfd.detachFd().toLong(), MTU.toLong(), settings.configJson(), this)
+            snf.core.Core.start(pfd.detachFd().toLong(), MTU.toLong(), config, this)
             lastError = null
             // Only true once our tunnel is established. shortcut: read at start, so toggling Always-on shows after a restart.
             alwaysOn = isAlwaysOn

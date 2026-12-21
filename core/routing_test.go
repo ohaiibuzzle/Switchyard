@@ -31,3 +31,29 @@ func TestEncryptedUpstream(t *testing.T) {
 		}
 	}
 }
+
+func TestNeedsUID(t *testing.T) {
+	apps := set([]int{1})
+	for _, tc := range []struct {
+		name string
+		s    state
+		port uint16
+		want bool
+	}{
+		{"default", state{}, 443, false},
+		{"DNS", state{}, 53, true},
+		{"logging", state{cfg: config{Log: true}}, 443, true},
+		{"blocked apps", state{blocked: apps}, 443, true},
+		{"selected apps without backend", state{routed: apps}, 443, true},
+		{"selective proxy", state{routed: apps, cfg: config{ProxyURL: "socks5://localhost"}}, 443, true},
+		{"selective WireGuard", state{routed: apps, wg: &wgTunnel{}}, 443, true},
+		{"selective exit node", state{routed: apps, ts: &tsNode{}, cfg: config{TSExit: true}}, 443, true},
+		{"all apps", state{routed: apps, cfg: config{RouteAll: true}}, 443, false},
+		{"all apps with blocking", state{blocked: apps, cfg: config{RouteAll: true}}, 443, true},
+		{"all apps with logging", state{cfg: config{RouteAll: true, Log: true}}, 443, true},
+	} {
+		if got := tc.s.needsUID(tc.port); got != tc.want {
+			t.Errorf("%s: needsUID(%d) = %t, want %t", tc.name, tc.port, got, tc.want)
+		}
+	}
+}

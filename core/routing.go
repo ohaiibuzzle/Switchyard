@@ -80,6 +80,12 @@ func domains(xs []string) domainSet {
 	return d
 }
 
+func (s *state) needsUID(port uint16) bool {
+	// DNS connections can outlive a change to the logging setting.
+	return port == 53 || s.cfg.Log || len(s.blocked) != 0 ||
+		(!s.cfg.RouteAll && len(s.routed) != 0)
+}
+
 func routed(s *state, uid int) bool { return s.cfg.RouteAll || s.routed[uid] }
 
 // viaWG returns the tunnel if this flow should use it: app selected and dst inside the peer's AllowedIPs.
