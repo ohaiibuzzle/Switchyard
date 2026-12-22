@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -156,19 +157,7 @@ func verdict(s *state, proto int, src, dst netip.AddrPort) (int, string) {
 	if c := cb.Load(); c != nil && s.needsUID(dst.Port()) {
 		uid = (*c).UidFor(proto, src.Addr().String(), int(src.Port()), dst.Addr().String(), int(dst.Port()))
 	}
-	why := ""
-	switch p := dst.Port(); {
-	case s.blocked[uid]:
-		why = "app"
-	case p != 53 && s.blockIPs.has(dst.Addr()): // we answer DNS ourselves, so no query reaches a blocked IP anyway
-		why = "rule"
-	case s.cfg.BlockBypass && p == 853:
-		why = "dot"
-	case s.cfg.BlockBypass && p == 443 && bypassIPs[dst.Addr()]:
-		why = "doh"
-	case s.cfg.BlockQUIC && proto == unix.IPPROTO_UDP && p == 443:
-		why = "quic"
-	}
+	why := s.blockReason(uid, proto == unix.IPPROTO_UDP, dst)
 	if why != "" {
 		name := "tcp"
 		if proto == unix.IPPROTO_UDP {
@@ -238,7 +227,7 @@ func onUDP(r *udp.ForwarderRequest) bool {
 	if e != nil {
 		return true
 	}
-	go handleUDP(s, &udpFlow{gonet.NewUDPConn(&wq, ep), ep, &wq}, src, dst)
+	go handleUDP(s, &udpFlow{UDPConn: gonet.NewUDPConn(&wq, ep), ep: ep, wq: &wq}, src, dst)
 	return true
 }
 
@@ -258,18 +247,19 @@ func handleUDP(s *state, c *udpFlow, src, dst netip.AddrPort) {
 }
 
 // resolve answers one DNS query: sinkhole if blocked, else ask the secure upstream.
-func resolve(q []byte, uid int) []byte {
+func resolve(q []byte, uid int, udp bool) []byte {
 	s := cur.Load()
 	m := new(dns.Msg)
 	if s == nil || m.Unpack(q) != nil {
 		return nil
 	}
 	resp := new(dns.Msg)
-	why, name := "", ""
-	if len(m.Question) == 1 {
-		name = normName(m.Question[0].Name)
-		why = dnsDecision(s, name)
+	if len(m.Question) != 1 {
+		out, _ := resp.SetRcode(m, dns.RcodeFormatError).Pack()
+		return out
 	}
+	name := normName(m.Question[0].Name)
+	why := dnsDecision(s, name)
 	ev := event{UID: uid, Proto: "dns", Host: name, Action: "allow"}
 	if why != "" {
 		resp.SetRcode(m, dns.RcodeNameError)
@@ -284,6 +274,14 @@ func resolve(q []byte, uid int) []byte {
 		noteAnswer(r)
 	}
 	record(ev)
+	size := dns.MaxMsgSize
+	if udp {
+		size = dns.MinMsgSize
+		if o := m.IsEdns0(); o != nil {
+			size = int(o.UDPSize())
+		}
+	}
+	resp.Truncate(size) // compresses first, and tells the client to retry over TCP if that's not enough
 	out, _ := resp.Pack()
 	return out
 }
@@ -297,7 +295,7 @@ func serveDNSTCP(c net.Conn, uid int) {
 		if err != nil {
 			return
 		}
-		a := resolve(q, uid)
+		a := resolve(q, uid, false)
 		if a == nil {
 			return
 		}
@@ -307,19 +305,29 @@ func serveDNSTCP(c net.Conn, uid int) {
 	}
 }
 
-const udpIdle = 60 * time.Second
+var udpIdle = 60 * time.Second
 
 type udpFlow struct {
 	*gonet.UDPConn
-	ep tcpip.Endpoint
-	wq *waiter.Queue
+	ep   tcpip.Endpoint
+	wq   *waiter.Queue
+	last atomic.Int64 // unix ns of the latest datagram either way
 }
 
+func (c *udpFlow) touch() { c.last.Store(time.Now().UnixNano()) }
+
+func (c *udpFlow) Write(b []byte) (int, error) {
+	c.touch()
+	return c.UDPConn.Write(b)
+}
+
+// receive returns once neither side has sent anything for udpIdle, or the flow is closed.
 // Read directly into a growing buffer so small datagrams stay small without truncating large ones.
 func (c *udpFlow) receive(f func([]byte)) {
 	entry, ready := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventErr)
 	c.wq.EventRegister(&entry)
 	defer c.wq.EventUnregister(&entry)
+	c.touch()
 	timer := time.NewTimer(udpIdle)
 	defer timer.Stop()
 	var buf bytes.Buffer
@@ -331,17 +339,21 @@ func (c *udpFlow) receive(f func([]byte)) {
 		buf.Reset()
 		_, err := c.ep.Read(dst, tcpip.ReadOptions{})
 		if _, blocked := err.(*tcpip.ErrWouldBlock); blocked {
-			timer.Reset(udpIdle)
-			select {
-			case <-ready:
-				continue
-			case <-timer.C:
+			left := udpIdle - time.Since(time.Unix(0, c.last.Load()))
+			if left <= 0 {
 				return
 			}
+			timer.Reset(left)
+			select {
+			case <-ready:
+			case <-timer.C:
+			}
+			continue
 		}
 		if err != nil {
 			return
 		}
+		c.touch()
 		if f != nil {
 			f(buf.Bytes())
 		}
@@ -352,7 +364,7 @@ func serveDNSUDP(c *udpFlow, uid int) {
 	c.receive(func(q []byte) {
 		q = append([]byte(nil), q...)
 		go func() {
-			if a := resolve(q, uid); a != nil {
+			if a := resolve(q, uid, true); a != nil {
 				c.Write(a)
 			}
 		}()
@@ -390,7 +402,6 @@ func forwardUDP(s *state, c *udpFlow, uid int, dst netip.AddrPort) {
 		// Tunnel sockets expose only blocking reads, so reserve space for a whole datagram.
 		buf := make([]byte, 65535)
 		for {
-			out.SetReadDeadline(time.Now().Add(udpIdle))
 			n, err := out.Read(buf)
 			if err != nil {
 				return
@@ -427,7 +438,6 @@ func directReplies(sock *net.UDPConn, dst io.Writer) {
 		return true
 	}
 	for {
-		sock.SetReadDeadline(time.Now().Add(udpIdle))
 		if raw.Read(read) != nil {
 			return
 		}
@@ -441,14 +451,29 @@ func directReplies(sock *net.UDPConn, dst io.Writer) {
 	}
 }
 
+var halfCloseIdle = 5 * time.Minute
+
+// meter counts the bytes read from a conn.
+type meter struct {
+	net.Conn
+	n atomic.Int64
+}
+
+func (m *meter) Read(b []byte) (int, error) {
+	n, err := m.Conn.Read(b)
+	m.n.Add(int64(n))
+	return n, err
+}
+
 func forwardTCP(s *state, c *gonet.TCPConn, out net.Conn, dst netip.AddrPort) {
 	defer c.Close()
 	defer out.Close()
 
 	// Server->client starts first so server-speaks-first protocols aren't stalled by firstFlight.
 	done := make(chan struct{})
+	replies := &meter{Conn: out}
 	go func() {
-		io.Copy(c, out)
+		io.Copy(c, replies)
 		c.CloseWrite()
 		close(done)
 	}()
@@ -466,11 +491,24 @@ func forwardTCP(s *state, c *gonet.TCPConn, out net.Conn, dst netip.AddrPort) {
 	if len(head) > 0 && writeFirstFlight(out, head, tail, plan) != nil {
 		return
 	}
-	io.Copy(out, c)
+	if _, err := io.Copy(out, c); err != nil {
+		return // the app reset, or the engine stopped: nobody is left to read the server's half
+	}
 	if tc, ok := out.(halfCloseConn); ok {
 		tc.CloseWrite()
 	}
-	<-done
+	// The app may be gone for good, which looks the same as a half-close, so a server that goes quiet is dropped.
+	for {
+		before := replies.n.Load()
+		select {
+		case <-done:
+			return
+		case <-time.After(halfCloseIdle):
+			if replies.n.Load() == before {
+				return
+			}
+		}
+	}
 }
 
 // firstFlight reads the client's opening bytes, waiting for a whole TLS record

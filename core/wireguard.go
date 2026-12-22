@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -23,13 +24,19 @@ type wgConfig struct {
 	mtu     int
 	uapi    string // IPC "set" body: device lines, then peers
 	allowed []netip.Prefix
-	peers   []string // hex public keys
+	peers   []*wgPeer
+}
+
+type wgPeer struct {
+	key     string // hex public key
+	uapi    strings.Builder
+	pending string // endpoint host:port whose name didn't resolve yet
 }
 
 func wgKey(b64 string) (string, error) {
 	k, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
 	if err != nil || len(k) != 32 {
-		return "", fmt.Errorf("bad key %q", b64)
+		return "", errors.New("bad key")
 	}
 	return hex.EncodeToString(k), nil
 }
@@ -39,11 +46,12 @@ func wgKey(b64 string) (string, error) {
 func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig, error) {
 	c := &wgConfig{mtu: 1420}
 	// UAPI wants device keys before the first public_key, so the sections build separately.
-	var dev, peers strings.Builder
+	var dev strings.Builder
+	var peer *wgPeer
 	hasKey := false
 	section := ""
 	sc := bufio.NewScanner(strings.NewReader(s))
-	for sc.Scan() {
+	for n := 1; sc.Scan(); n++ {
 		line := strings.TrimSpace(sc.Text())
 		if i := strings.IndexAny(line, "#;"); i >= 0 {
 			line = strings.TrimSpace(line[:i])
@@ -53,11 +61,15 @@ func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig
 		}
 		if strings.HasPrefix(line, "[") {
 			section = strings.ToLower(strings.Trim(line, "[] "))
+			if section == "peer" {
+				peer = &wgPeer{}
+				c.peers = append(c.peers, peer)
+			}
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
-			return nil, fmt.Errorf("bad line %q", line)
+			return nil, fmt.Errorf("bad line %d", n)
 		}
 		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
 		list := func() []string {
@@ -106,58 +118,68 @@ func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig
 			if err != nil {
 				return nil, fmt.Errorf("PublicKey: %w", err)
 			}
-			// public_key starts a new peer block in UAPI; later peer keys apply to it.
-			fmt.Fprintf(&peers, "public_key=%s\nreplace_allowed_ips=true\n", h)
-			c.peers = append(c.peers, h)
+			peer.key = h
 		case "peer.presharedkey":
 			h, err := wgKey(v)
 			if err != nil {
 				return nil, fmt.Errorf("PresharedKey: %w", err)
 			}
-			fmt.Fprintf(&peers, "preshared_key=%s\n", h)
+			fmt.Fprintf(&peer.uapi, "preshared_key=%s\n", h)
 		case "peer.endpoint":
 			host, port, err := net.SplitHostPort(v)
 			if err != nil {
 				return nil, fmt.Errorf("Endpoint %q: %w", v, err)
 			}
-			ip, err := netip.ParseAddr(host)
-			if err != nil {
-				// shortcut: resolved once at connect, re-import the config if the endpoint's IP changes.
-				if ip, err = resolve(host); err != nil {
-					return nil, fmt.Errorf("Endpoint %q: %w", host, err)
-				}
-			}
 			p, err := strconv.ParseUint(port, 10, 16)
 			if err != nil {
 				return nil, fmt.Errorf("Endpoint port %q", port)
 			}
-			fmt.Fprintf(&peers, "endpoint=%s\n", netip.AddrPortFrom(ip, uint16(p)))
+			ip, err := netip.ParseAddr(host)
+			if err != nil {
+				// shortcut: resolved once at connect, re-import the config if the endpoint's IP changes.
+				if ip, err = resolve(host); err != nil {
+					peer.pending = v
+					continue
+				}
+			}
+			fmt.Fprintf(&peer.uapi, "endpoint=%s\n", netip.AddrPortFrom(ip, uint16(p)))
 		case "peer.allowedips":
 			for _, a := range list() {
-				p, err := netip.ParsePrefix(a)
-				if err != nil {
-					return nil, fmt.Errorf("AllowedIPs %q: %w", a, err)
+				p, ok := parsePrefix(a)
+				if !ok {
+					return nil, fmt.Errorf("bad AllowedIPs %q", a)
 				}
-				fmt.Fprintf(&peers, "allowed_ip=%s\n", p.Masked())
-				c.allowed = append(c.allowed, p.Masked())
+				fmt.Fprintf(&peer.uapi, "allowed_ip=%s\n", p)
+				c.allowed = append(c.allowed, p)
 			}
 		case "peer.persistentkeepalive":
+			if strings.EqualFold(v, "off") {
+				v = "0"
+			}
 			if _, err := strconv.Atoi(v); err != nil {
 				return nil, fmt.Errorf("bad PersistentKeepalive %q", v)
 			}
-			fmt.Fprintf(&peers, "persistent_keepalive_interval=%s\n", v)
+			fmt.Fprintf(&peer.uapi, "persistent_keepalive_interval=%s\n", v)
 		}
 	}
-	c.uapi = dev.String() + peers.String()
-	if !hasKey || len(c.addrs) == 0 || len(c.peers) == 0 {
+	ok := hasKey && len(c.addrs) != 0 && len(c.peers) != 0
+	for _, p := range c.peers {
+		ok = ok && p.key != ""
+		// public_key starts a peer block in UAPI, wherever the config had it.
+		fmt.Fprintf(&dev, "public_key=%s\nreplace_allowed_ips=true\n%s", p.key, p.uapi.String())
+	}
+	if !ok {
 		return nil, fmt.Errorf("config needs [Interface] PrivateKey and Address, then a [Peer] with PublicKey")
 	}
+	c.uapi = dev.String()
 	return c, nil
 }
 
+// routes says ip belongs in the tunnel. As in WireGuard's Windows and Android apps, a single peer with
+// a /0 claims everything, so a v4-only tunnel refuses v6 instead of leaking it; two /1 halves opt out.
 func (c *wgConfig) routes(ip netip.Addr) bool {
 	for _, p := range c.allowed {
-		if p.Contains(ip) {
+		if p.Contains(ip) || p.Bits() == 0 && len(c.peers) == 1 {
 			return true
 		}
 	}
@@ -201,6 +223,11 @@ func wgFor(src string) (*wgTunnel, error) {
 		if c, err = parseWG(src, systemResolve); err != nil {
 			return nil, fmt.Errorf("wireguard: %w", err)
 		}
+		for _, p := range c.peers {
+			if p.pending != "" && wgCur != nil {
+				return nil, fmt.Errorf("wireguard: can't resolve %s", p.pending)
+			}
+		}
 	}
 	if wgCur != nil {
 		wgCur.dev.Close()
@@ -209,7 +236,7 @@ func wgFor(src string) (*wgTunnel, error) {
 	if c == nil {
 		return nil, nil
 	}
-	t, err := startWG(c)
+	t, err := startWG(c, systemResolve)
 	if err != nil {
 		return nil, fmt.Errorf("wireguard: %w", err)
 	}
@@ -218,7 +245,7 @@ func wgFor(src string) (*wgTunnel, error) {
 	return t, nil
 }
 
-func startWG(c *wgConfig) (*wgTunnel, error) {
+func startWG(c *wgConfig, resolve func(string) (netip.Addr, error)) (*wgTunnel, error) {
 	tdev, tnet, err := netstack.CreateNetTUN(c.addrs, nil, c.mtu)
 	if err != nil {
 		return nil, err
@@ -236,15 +263,42 @@ func startWG(c *wgConfig) (*wgTunnel, error) {
 	}
 	// WireGuard handshakes lazily, on first packet. Kick it now so the status is real
 	// and the first app connection doesn't pay for the handshake.
-	for _, h := range c.peers {
-		var k device.NoisePublicKey
-		if k.FromHex(h) == nil {
-			if p := dev.LookupPeer(k); p != nil {
-				p.SendKeepalive()
-			}
+	for _, p := range c.peers {
+		if p.pending != "" {
+			go connectLater(dev, p, resolve)
+		} else {
+			kick(dev, p.key)
 		}
 	}
 	return &wgTunnel{wgConfig: c, dev: dev, tnet: tnet}, nil
+}
+
+func kick(dev *device.Device, key string) {
+	var k device.NoisePublicKey
+	if k.FromHex(key) == nil {
+		if p := dev.LookupPeer(k); p != nil {
+			p.SendKeepalive()
+		}
+	}
+}
+
+// connectLater retries an endpoint name until it resolves, so starting before the network is up
+// (Always-on at boot) still filters: the tunnel's flows fail meanwhile, everything else works.
+func connectLater(dev *device.Device, p *wgPeer, resolve func(string) (netip.Addr, error)) {
+	host, port, _ := net.SplitHostPort(p.pending)
+	for {
+		if ip, err := resolve(host); err == nil {
+			if dev.IpcSet(fmt.Sprintf("public_key=%s\nupdate_only=true\nendpoint=%s\n", p.key, net.JoinHostPort(ip.String(), port))) == nil {
+				kick(dev, p.key)
+			}
+			return
+		}
+		select {
+		case <-dev.Wait():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
 }
 
 // WgHandshakeAge is seconds since the newest peer handshake: -1 = none yet, -2 = WireGuard off.

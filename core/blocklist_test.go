@@ -2,6 +2,7 @@ package core
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -35,6 +36,19 @@ func TestIPRule(t *testing.T) {
 	} {
 		if got := IPRule(in); got != want {
 			t.Errorf("IPRule(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestParseListLines(t *testing.T) {
+	s := domainSet{}
+	s.parseList(strings.NewReader("site.com##.ad-banner\nsite.com#@#.promo\nsite.com##div > .ad.box #x.y\n0.0.0.0 a.example b.example # c.example\nplain.example # note\n"))
+	for name, want := range map[string]bool{
+		"www.site.com": false, "ad.box": false, "x.y": false,
+		"a.example": true, "b.example": true, "c.example": false, "plain.example": true,
+	} {
+		if s.has(name) != want {
+			t.Errorf("has(%s) = %v, want %v", name, !want, want)
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -25,7 +26,7 @@ func newDialer(raw string) (dialFunc, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("proxy: %w", err)
+		return nil, errors.New("proxy: not a valid URL") // err would quote the password
 	}
 	switch u.Scheme {
 	case "socks5", "socks5h":

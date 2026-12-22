@@ -1,9 +1,11 @@
 package core
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -240,5 +242,77 @@ func loopback(t *testing.T, iface string) {
 
 	if age := WgHandshakeAge(); age < 0 || age > 5 {
 		t.Fatalf("handshake age %d", age)
+	}
+}
+
+func TestParseWGPeers(t *testing.T) {
+	_, k1 := keypair(t)
+	_, k2 := keypair(t)
+	iface := "[Interface]\nPrivateKey=" + b64(k1) + "\nAddress=10.0.0.2\n"
+	c, err := parseWG(iface+"[Peer]\nPublicKey="+b64(k1)+"\nAllowedIPs=10.1.0.0/16\n[Peer]\nEndpoint=192.0.2.2:2\nAllowedIPs=10.2.0.1\nPersistentKeepalive=off\nPublicKey="+b64(k2)+"\n", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "public_key=" + hex.EncodeToString(k1) + "\nreplace_allowed_ips=true\nallowed_ip=10.1.0.0/16\n" +
+		"public_key=" + hex.EncodeToString(k2) + "\nreplace_allowed_ips=true\nendpoint=192.0.2.2:2\nallowed_ip=10.2.0.1/32\npersistent_keepalive_interval=0\n"
+	if !strings.HasSuffix(c.uapi, want) {
+		t.Errorf("got:\n%s\nwant suffix:\n%s", c.uapi, want)
+	}
+	if _, err := parseWG(iface+"[Peer]\nAllowedIPs=::/0\n", nil); err == nil {
+		t.Error("a peer without a key must fail")
+	}
+	if _, err := parseWG("[Interface]\nPrivateKey=secretTypo\n", nil); err == nil || strings.Contains(err.Error(), "secretTypo") {
+		t.Errorf("error must not quote the key: %v", err)
+	}
+}
+
+func TestDefaultRouteClaimsEverything(t *testing.T) {
+	v4, v6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")
+	for _, tc := range []struct {
+		allowed string
+		peers   int
+		v4, v6  bool
+	}{
+		{"0.0.0.0/0", 1, true, true},
+		{"::/0", 1, true, true},
+		{"0.0.0.0/0", 2, true, false},
+		{"0.0.0.0/1,128.0.0.0/1", 1, true, false},
+		{"10.0.0.0/8", 1, false, false},
+	} {
+		c := &wgConfig{peers: make([]*wgPeer, tc.peers)}
+		for _, p := range strings.Split(tc.allowed, ",") {
+			c.allowed = append(c.allowed, netip.MustParsePrefix(p))
+		}
+		if g4, g6 := c.routes(v4), c.routes(v6); g4 != tc.v4 || g6 != tc.v6 {
+			t.Errorf("%s with %d peers: v4 %v v6 %v, want %v %v", tc.allowed, tc.peers, g4, g6, tc.v4, tc.v6)
+		}
+	}
+}
+
+// A tunnel started before its endpoint's name resolves must connect once it does.
+func TestWireGuardLateEndpoint(t *testing.T) {
+	sPriv, sPub := keypair(t)
+	cPriv, cPub := keypair(t)
+	awg := "jc=4\njmin=40\njmax=70\ns1=15\ns2=18\nh1=123456\nh2=234567\nh3=345678\nh4=456789\n"
+	port := echoPeer(t, sPriv, cPub, awg)
+	c, err := parseWG(fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.9.0.2\n%s[Peer]\nPublicKey=%s\nEndpoint=vpn.example:%s\nAllowedIPs=0.0.0.0/0\n", b64(cPriv), awg, b64(sPub), port),
+		func(string) (netip.Addr, error) { return netip.Addr{}, errors.New("offline") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	tun, err := startWG(c, func(string) (netip.Addr, error) { return netip.MustParseAddr("127.0.0.1"), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.dev.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := tun.tnet.DialContextTCPAddrPort(ctx, netip.MustParseAddrPort("10.9.0.1:7"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if _, err := tun.tnet.DialUDPAddrPort(netip.AddrPort{}, netip.MustParseAddrPort("[2001:db8::1]:443")); err == nil {
+		t.Error("a v4-only tunnel must refuse v6")
 	}
 }

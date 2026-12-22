@@ -1,6 +1,7 @@
 package core
 
 import (
+	"net/netip"
 	"testing"
 
 	"github.com/ameshkov/dnsstamps"
@@ -54,6 +55,39 @@ func TestNeedsUID(t *testing.T) {
 	} {
 		if got := tc.s.needsUID(tc.port); got != tc.want {
 			t.Errorf("%s: needsUID(%d) = %t, want %t", tc.name, tc.port, got, tc.want)
+		}
+	}
+}
+
+func TestBlockReason(t *testing.T) {
+	apps := set([]int{7})
+	web, dns := netip.MustParseAddrPort("192.0.2.1:443"), netip.MustParseAddrPort("192.0.2.1:53")
+	_, ips := splitRules([]string{"192.0.2.0/24"})
+	for name, tc := range map[string]struct {
+		s    state
+		uid  int
+		udp  bool
+		dst  netip.AddrPort
+		want string
+	}{
+		"blocked app":                 {state{blocked: apps}, 7, false, web, "app"},
+		"blocked app's DNS":           {state{blocked: apps}, 7, true, dns, "app"},
+		"other app":                   {state{blocked: apps}, 8, false, web, ""},
+		"unknown while blocking":      {state{blocked: apps}, -1, true, web, "unknown"},
+		"unknown DNS":                 {state{blocked: apps}, -1, true, dns, ""},
+		"unknown, nothing per app":    {state{}, -1, true, web, ""},
+		"unknown, picked for proxy":   {state{routed: apps, cfg: config{ProxyURL: "x"}}, -1, true, web, "unknown"},
+		"unknown, picks but no route": {state{routed: apps}, -1, true, web, ""},
+		"unknown, all routed":         {state{routed: apps, cfg: config{ProxyURL: "x", RouteAll: true}}, -1, true, web, ""},
+		"IP rule":                     {state{blockIPs: ips}, 8, false, web, "rule"},
+		"IP rule spares DNS":          {state{blockIPs: ips}, 8, true, dns, ""},
+		"DoT":                         {state{cfg: config{BlockBypass: true}}, 8, false, netip.MustParseAddrPort("192.0.2.1:853"), "dot"},
+		"DoH":                         {state{cfg: config{BlockBypass: true}}, 8, false, netip.MustParseAddrPort("8.8.8.8:443"), "doh"},
+		"QUIC":                        {state{cfg: config{BlockQUIC: true}}, 8, true, web, "quic"},
+		"TCP is not QUIC":             {state{cfg: config{BlockQUIC: true}}, 8, false, web, ""},
+	} {
+		if got := tc.s.blockReason(tc.uid, tc.udp, tc.dst); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
 	}
 }

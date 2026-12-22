@@ -86,6 +86,30 @@ func (s *state) needsUID(port uint16) bool {
 		(!s.cfg.RouteAll && len(s.routed) != 0)
 }
 
+// needsOwner says an unknown owner matters: it could be a blocked app, or one picked for the route.
+func (s *state) needsOwner() bool {
+	routing := s.wg != nil || s.cfg.ProxyURL != "" || s.cfg.TSExit
+	return len(s.blocked) != 0 || routing && !s.cfg.RouteAll && len(s.routed) != 0
+}
+
+func (s *state) blockReason(uid int, udp bool, dst netip.AddrPort) string {
+	switch p := dst.Port(); {
+	case s.blocked[uid]:
+		return "app"
+	case p != 53 && s.blockIPs.has(dst.Addr()): // we answer DNS ourselves, so no query reaches a blocked IP anyway
+		return "rule"
+	case s.cfg.BlockBypass && p == 853:
+		return "dot"
+	case s.cfg.BlockBypass && p == 443 && bypassIPs[dst.Addr()]:
+		return "doh"
+	case s.cfg.BlockQUIC && udp && p == 443:
+		return "quic"
+	case p != 53 && uid < 0 && s.needsOwner(): // an app that sends and closes at once is gone before the lookup
+		return "unknown"
+	}
+	return ""
+}
+
 func routed(s *state, uid int) bool { return s.cfg.RouteAll || s.routed[uid] }
 
 // viaWG returns the tunnel if this flow should use it: app selected and dst inside the peer's AllowedIPs.

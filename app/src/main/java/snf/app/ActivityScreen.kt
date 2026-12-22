@@ -69,7 +69,7 @@ private fun appFor(ctx: Context, uid: Int): AppId = appIds.getOrPut(uid) {
     }
 }
 
-// Codes come from core: verdict (tunnel.go), dnsDecision and upstreamDial (routing.go).
+// Codes come from core: blockReason, dnsDecision and upstreamDial (routing.go).
 private fun reasonText(e: Ev) = when (e.action) {
     "block" -> when (e.reason) {
         "app" -> "App blocked"
@@ -79,6 +79,7 @@ private fun reasonText(e: Ev) = when (e.action) {
         "dot" -> "Private DNS port"
         "doh" -> "DoH server"
         "quic" -> "QUIC"
+        "unknown" -> "App unknown"
         else -> "Blocked"
     }
     "fail" -> "Failed"

@@ -105,6 +105,13 @@ func TestHTTP(t *testing.T) {
 	if _, tl := desyncHTTP([]byte("\x16\x03\x01junk")); tl != nil {
 		t.Fatal("non-HTTP must pass through")
 	}
+	// Invalid UTF-8 grows when lowercased, which used to shift the cut or panic.
+	for _, pre := range []string{strings.Repeat("\xff", 50), "GET /caf\xe9 HTTP/1.1"} {
+		h, tl := desyncHTTP([]byte(pre + "\r\nHost: a.com\r\n\r\n"))
+		if got := string(h) + string(tl); got != pre+"\r\nhoSt:a.com\r\n\r\n" {
+			t.Errorf("got %q", got)
+		}
+	}
 }
 
 // echoServer accepts one conn on loopback and echoes it.

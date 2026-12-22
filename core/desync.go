@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"regexp"
 	"sync"
 )
 
@@ -128,19 +129,18 @@ func desyncTLS(b []byte, split, frag bool) (head, tail []byte) {
 	return append(r1, r2...), nil
 }
 
-var hostHdr = []byte("\r\nhost:")
+var hostHdr = regexp.MustCompile(`(?i)\r\nhost:[ \t]*`)
 
 // desyncHTTP mixes the Host header's case, drops the space after the colon and
 // cuts it inside the hostname. Non-HTTP or Host-less data passes through whole.
 func desyncHTTP(b []byte) (head, tail []byte) {
-	i := bytes.Index(bytes.ToLower(b), hostHdr)
-	if i < 0 {
+	m := hostHdr.FindIndex(b)
+	if m == nil {
 		return b, nil
 	}
-	out := append([]byte{}, b[:i]...)
+	out := append([]byte{}, b[:m[0]]...)
 	out = append(out, "\r\nhoSt:"...)
-	rest := b[i+len(hostHdr):]
-	rest = bytes.TrimLeft(rest, " \t")
+	rest := b[m[1]:]
 	cut := len(out) + min(bytes.IndexByte(rest, '\r'), len(rest))/2
 	out = append(out, rest...)
 	if cut <= len(out)-len(rest) { // empty host value

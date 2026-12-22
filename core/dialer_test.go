@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -106,5 +107,11 @@ func TestBufferedProxyWithoutCloseWrite(t *testing.T) {
 	peer.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("expected closed socket, got %v", err)
+	}
+}
+
+func TestProxyErrorHidesPassword(t *testing.T) {
+	if _, err := newDialer("socks5://bob:hunter2@host:99x"); err == nil || strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("got %v", err)
 	}
 }

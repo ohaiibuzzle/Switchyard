@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -38,27 +39,35 @@ func (s domainSet) parseList(r io.Reader) {
 		if line == "" || line[0] == '#' || line[0] == '!' || line[0] == '[' {
 			continue
 		}
-		if i := strings.IndexByte(line, '#'); i >= 0 {
-			line = strings.TrimSpace(line[:i])
-		}
 		f := strings.Fields(line)
-		d := f[0]
-		if len(f) >= 2 { // hosts format: "0.0.0.0 domain"
-			d = f[1]
+		// Only a '#' that starts a word is a comment: "site.com##.ad" hides an element, it doesn't block the site.
+		if i := slices.IndexFunc(f, func(w string) bool { return w[0] == '#' }); i >= 0 {
+			f = f[:i]
 		}
-		if strings.HasPrefix(d, "||") {
-			if !strings.HasSuffix(d, "^") {
-				continue // path/regex rules are not domain rules
+		if len(f) >= 2 { // hosts format: "0.0.0.0 domain [domain...]"
+			if _, err := netip.ParseAddr(f[0]); err != nil {
+				continue
 			}
-			d = d[2 : len(d)-1]
+			f = f[1:]
 		}
-		d = strings.TrimPrefix(strings.TrimPrefix(d, "*."), ".")
-		d = normName(d)
-		if d == "" || !strings.Contains(d, ".") || strings.ContainsAny(d, "/*$@|^:") {
-			continue // also skips localhost, IPv6 and broadcast entries
+		for _, d := range f {
+			s.addEntry(d)
 		}
-		s[d] = struct{}{}
 	}
+}
+
+func (s domainSet) addEntry(d string) {
+	if strings.HasPrefix(d, "||") {
+		if !strings.HasSuffix(d, "^") {
+			return // path/regex rules are not domain rules
+		}
+		d = d[2 : len(d)-1]
+	}
+	d = normName(strings.TrimPrefix(strings.TrimPrefix(d, "*."), "."))
+	if !strings.Contains(d, ".") || strings.ContainsAny(d, "/*$@|^:#") {
+		return // also skips localhost, IPv6 and broadcast entries
+	}
+	s[d] = struct{}{}
 }
 
 func loadLists(paths []string) domainSet {
