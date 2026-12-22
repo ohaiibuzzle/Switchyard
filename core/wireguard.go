@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -29,7 +28,8 @@ type wgConfig struct {
 type wgPeer struct {
 	key  string // hex public key
 	uapi strings.Builder
-	host string // the endpoint, when it's a name for connectLater to look up
+	addr netip.AddrPort // the endpoint, or
+	host string         // its name for connectLater to look up, with port
 	port uint16
 }
 
@@ -68,9 +68,8 @@ func parseWG(s string) (*wgConfig, error) {
 	var peer *wgPeer
 	hasKey := false
 	section := ""
-	sc := bufio.NewScanner(strings.NewReader(s))
-	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(sc.Text())
+	for n, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
 		if i := strings.IndexAny(line, "#;"); i >= 0 {
 			line = strings.TrimSpace(line[:i])
 		}
@@ -87,7 +86,7 @@ func parseWG(s string) (*wgConfig, error) {
 		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
-			return nil, fmt.Errorf("bad line %d", n)
+			return nil, fmt.Errorf("bad line %d", n+1)
 		}
 		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
 		list := func() []string {
@@ -162,10 +161,11 @@ func parseWG(s string) (*wgConfig, error) {
 			if err != nil {
 				return nil, fmt.Errorf("Endpoint port %q", port)
 			}
+			// The last one counts, so it replaces both forms.
 			if ip, err := netip.ParseAddr(host); err != nil {
-				peer.host, peer.port = host, uint16(p)
+				peer.addr, peer.host, peer.port = netip.AddrPort{}, host, uint16(p)
 			} else {
-				fmt.Fprintf(&peer.uapi, "endpoint=%s\n", netip.AddrPortFrom(ip, uint16(p)))
+				peer.addr, peer.host = netip.AddrPortFrom(ip, uint16(p)), ""
 			}
 		case "peer.allowedips":
 			for _, a := range list() {
@@ -182,14 +182,24 @@ func parseWG(s string) (*wgConfig, error) {
 			}
 			fmt.Fprintf(&peer.uapi, "persistent_keepalive_interval=%s\n", v) // AmneziaWG also takes a range, "25-35"
 		default:
-			return nil, fmt.Errorf("unknown setting %q on line %d", k, n)
+			return nil, fmt.Errorf("unknown setting %q on line %d", k, n+1)
 		}
 	}
 	ok := hasKey && len(c.addrs) != 0 && len(c.peers) != 0
+	seen := map[string]bool{}
 	for _, p := range c.peers {
+		if p.key != "" && seen[p.key] {
+			// The device would keep only the last one's AllowedIPs, while routes counted both.
+			return nil, errors.New("two [Peer] sections have the same PublicKey")
+		}
+		seen[p.key] = true
 		ok = ok && p.key != ""
 		// public_key starts a peer block in UAPI, wherever the config had it.
-		fmt.Fprintf(&dev, "public_key=%s\nreplace_allowed_ips=true\n%s", p.key, p.uapi.String())
+		fmt.Fprintf(&dev, "public_key=%s\nreplace_allowed_ips=true\n", p.key)
+		if p.addr.IsValid() {
+			fmt.Fprintf(&dev, "endpoint=%s\n", p.addr)
+		}
+		dev.WriteString(p.uapi.String())
 	}
 	if !ok {
 		return nil, fmt.Errorf("config needs [Interface] PrivateKey and Address, then a [Peer] with PublicKey")

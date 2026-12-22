@@ -458,3 +458,41 @@ func TestPreferV4(t *testing.T) {
 		t.Error("want v4 when there is one, else v6")
 	}
 }
+
+func TestParseWGRepeats(t *testing.T) {
+	priv, _ := keypair(t)
+	_, a := keypair(t)
+	_, b := keypair(t)
+	peer := func(key []byte, rest string) string { return "[Peer]\nPublicKey=" + b64(key) + "\n" + rest + "\n" }
+	head := "[Interface]\nPrivateKey=" + b64(priv) + "\nAddress=10.0.0.2\n"
+
+	// The device knows peers by key: it would drop the first one's IPs, and v6 would skip a tunnel with a /0.
+	if _, err := parseWG(head + peer(a, "AllowedIPs=10.1.0.0/16") + peer(a, "AllowedIPs=0.0.0.0/0")); err == nil || !strings.Contains(err.Error(), "same PublicKey") {
+		t.Errorf("repeated peer: err %v", err)
+	}
+
+	// The last endpoint counts, whichever form each one has.
+	for _, tc := range []struct{ first, last, host, uapi string }{
+		{"old.example:1", "192.0.2.1:2", "", "endpoint=192.0.2.1:2\n"},
+		{"192.0.2.1:2", "new.example:1", "new.example", ""},
+		{"192.0.2.1:1", "192.0.2.2:2", "", "endpoint=192.0.2.2:2\n"},
+	} {
+		c, err := parseWG(head + peer(a, "Endpoint="+tc.first+"\nEndpoint="+tc.last+"\nAllowedIPs=0.0.0.0/0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		if tc.uapi != "" {
+			n = 1
+		}
+		if c.peers[0].host != tc.host || !strings.Contains(c.uapi, tc.uapi) || strings.Count(c.uapi, "endpoint=") != n {
+			t.Errorf("%s then %s: host %q, uapi:\n%s", tc.first, tc.last, c.peers[0].host, c.uapi)
+		}
+	}
+
+	// However long a line is, what follows it still counts.
+	c, err := parseWG(head + peer(a, "AllowedIPs=10.1.0.0/16") + "#" + strings.Repeat("x", 1<<17) + "\n" + peer(b, "AllowedIPs=10.2.0.0/16"))
+	if err != nil || len(c.peers) != 2 || !c.routes(netip.MustParseAddr("10.2.0.1")) {
+		t.Errorf("long line cut the config short: %v", err)
+	}
+}
