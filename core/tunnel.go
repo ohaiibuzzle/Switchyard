@@ -58,6 +58,7 @@ func Start(fd, mtu int, cfg string, c Callback) error {
 	defer func() {
 		if !started { // Stop() skips cleanup while stk is nil, so undo what newState brought up, even if it failed
 			unix.Close(fd)
+			cur.Store(nil)
 			if s != nil {
 				s.up.Close()
 			}
@@ -81,16 +82,17 @@ func Start(fd, mtu int, cfg string, c Callback) error {
 	})
 	sack := tcpip.TCPSACKEnabled(true)
 	st.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
-	if err := attachTun(st, ep); err != nil {
-		return err
-	}
-	// Accept packets for any destination and reply from it: we impersonate the whole internet.
-	st.SetPromiscuousMode(1, true)
-	st.SetSpoofing(1, true)
 	st.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
 	st.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(st, 0, 4096, onTCP).HandlePacket)
 	st.SetTransportProtocolHandler(udp.ProtocolNumber, udp.NewForwarder(st, onUDP).HandlePacket)
 	swap(s)
+	// Packets arrive from here on, so everything above has to be in place.
+	if err := attachTun(st, ep); err != nil {
+		return err
+	}
+	// Reply from any address and accept packets for any: we impersonate the whole internet.
+	st.SetSpoofing(1, true)
+	st.SetPromiscuousMode(1, true)
 	stk, tun = st, fd
 	started = true
 	logf("started, upstream %s", s.cfg.DNSUpstream)
