@@ -31,12 +31,12 @@ func TestRouteExitNode(t *testing.T) {
 	tailnet, public := netip.MustParseAddrPort("100.64.0.1:80"), netip.MustParseAddrPort("1.1.1.1:443")
 	for _, c := range []struct {
 		name   string
-		mode   string
+		mode   routeMode
 		all    bool
 		routed []int
 		uid    int
 		dst    netip.AddrPort
-		want   string // route name
+		want   via
 	}{
 		{"tailnet, no exit node", "off", true, nil, 1, tailnet, "tailscale"},
 		{"internet, no exit node", "off", true, nil, 1, public, "direct"},

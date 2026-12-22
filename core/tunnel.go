@@ -221,7 +221,7 @@ func onTCP(r *tcp.ForwarderRequest) {
 	}
 	// Dial before accepting so an unreachable target becomes a clean RST to the app.
 	out, rt, err := upstreamDial(s, uid, dst)
-	logFlow(uid, "tcp", dst, "allow", rt, err)
+	logFlow(uid, "tcp", dst, "allow", string(rt), err)
 	if err != nil {
 		logf("dial %s: %v", dst, err)
 		r.Complete(true)
@@ -434,17 +434,21 @@ func serveDNSUDP(c *udpFlow, uid int) {
 func forwardUDP(s *state, c *udpFlow, uid int, src, dst netip.AddrPort) {
 	rt, key := s.route(uid, dst), natKey{src: src}
 	switch rt {
-	case "tailscale", "exit node":
+	case viaTailscale, viaExit:
 		forwardTailscaleUDP(s.ts, rt, c, uid, dst)
 		return
-	case "wireguard":
+	case viaWG:
 		key.wg = s.wg
-	case "proxy":
-		rt = "direct" // shortcut: with a proxy, UDP other than QUIC goes direct, add SOCKS5 UDP ASSOCIATE if asked.
+	case viaProxy:
+		rt = viaDirect // shortcut: with a proxy, UDP other than QUIC goes direct, add SOCKS5 UDP ASSOCIATE if asked.
+	case viaDirect:
+	default:
+		logFlow(uid, "udp", dst, "allow", string(rt), errNoRoute)
+		return
 	}
 	n, err := joinNAT(key, dst, c)
 	if err != nil {
-		logFlow(uid, "udp", dst, "allow", rt, err)
+		logFlow(uid, "udp", dst, "allow", string(rt), err)
 		return
 	}
 	defer n.leave(dst, c)
@@ -456,16 +460,16 @@ func forwardUDP(s *state, c *udpFlow, uid int, src, dst netip.AddrPort) {
 		_, err := n.conn.WriteTo(b, to)
 		if !logged {
 			logged = true
-			logFlow(uid, "udp", dst, "allow", rt, err)
+			logFlow(uid, "udp", dst, "allow", string(rt), err)
 		}
 	})
 }
 
 // shortcut: a socket per destination, as tsnet can't send to any address from one; direct
 // connections between apps over an exit node may fail, revisit if tsnet learns to.
-func forwardTailscaleUDP(ts *tsNode, rt string, c *udpFlow, uid int, dst netip.AddrPort) {
+func forwardTailscaleUDP(ts *tsNode, rt via, c *udpFlow, uid int, dst netip.AddrPort) {
 	out, err := ts.dial("udp", dst)
-	logFlow(uid, "udp", dst, "allow", rt, err)
+	logFlow(uid, "udp", dst, "allow", string(rt), err)
 	if err != nil {
 		return
 	}

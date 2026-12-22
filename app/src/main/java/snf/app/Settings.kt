@@ -70,6 +70,14 @@ enum class Access(val title: String, val sub: String?) {
     Bypass("Bypass", "Skips filtering. Restarts the VPN."),
 }
 
+/** Where the routed apps' traffic goes. [key] is what's saved and what core reads. */
+enum class RouteMode(val key: String, val title: String, val sub: String? = null) {
+    Off("off", "Directly"),
+    Proxy("proxy", "Through a proxy", "TCP only. QUIC is blocked, other UDP goes direct"),
+    WireGuard("wg", "Through WireGuard"),
+    Exit("exit", "Through a Tailscale exit node"), // needs tsOn
+}
+
 /** A custom rule's effect on a domain or IP. Default: no rule, the lists decide. */
 enum class Rule { Block, Default, Allow }
 
@@ -172,7 +180,7 @@ class Settings private constructor(ctx: Context) {
     fun tricksOn() = listOf(tlsMethod.isNotEmpty(), tlsFrag, hostTricks, blockQuic, fakeQuic && !blockQuic).count { it }
 
     /** True when apps are routed one by one, so each app has its own switch. */
-    val pickRoutes get() = routeMode != "off" && !routeAll
+    val pickRoutes get() = routeMode != RouteMode.Off && !routeAll
 
     fun access(uid: Int, pkg: String) = when {
         pkg in bypassPkgs -> Access.Bypass
@@ -200,15 +208,17 @@ class Settings private constructor(ctx: Context) {
         putStringSet(BLOCK_RULES, if (r == Rule.Block) blockRules + entry else blockRules - entry)
     }
 
-    /** "off", "proxy", "wg" or "exit" (a Tailscale exit node, needs tsOn). Falls back to the pre-WireGuard proxyOn switch. */
-    var routeMode: String
-        get() = read { getString("routeMode", null) ?: if (getBoolean("proxyOn", false)) "proxy" else "off" }
-        set(v) = write { putString("routeMode", v) }
+    // As saved, so core rejects an unknown mode rather than us turning it into Off. Falls back to the pre-WireGuard proxyOn switch.
+    private val routeKey get() = read { getString("routeMode", null) ?: (if (getBoolean("proxyOn", false)) RouteMode.Proxy else RouteMode.Off).key }
+
+    var routeMode: RouteMode
+        get() = routeKey.let { k -> RouteMode.entries.firstOrNull { it.key == k } ?: RouteMode.Off }
+        set(v) = write { putString("routeMode", v.key) }
 
     /** Turning Tailscale off also leaves exit mode, visibly, rather than the exit node refusing all traffic. */
     fun setTailscale(on: Boolean) = write {
         putBoolean("tsOn", on)
-        if (!on && routeMode == "exit") putString("routeMode", "off")
+        if (!on && routeMode == RouteMode.Exit) putString("routeMode", RouteMode.Off.key)
     }
 
     fun wgProfiles(): List<WgProfile> {
@@ -252,7 +262,7 @@ class Settings private constructor(ctx: Context) {
         put("blockQuic", blockQuic)
         put("fakeQuic", fakeQuic)
         put("fakeTtl", fakeTtl)
-        put("routeMode", routeMode)
+        put("routeMode", routeKey)
         put("proxyUrl", proxyUrl)
         put("wgConf", activeWg()?.conf.orEmpty())
         put("routeAll", routeAll)

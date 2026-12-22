@@ -72,7 +72,7 @@ fun HomeScreen(s: Settings, open: (Page) -> Unit, goTo: (Tab) -> Unit) {
         )
         val privacy = listOfNotNull(
             if (s.tricksOn() > 0) "Disguise on" else null,
-            if (s.routeMode != "off") routeSummary(s) else null,
+            if (s.routeMode != RouteMode.Off) routeSummary(s) else null,
         ).joinToString(" · ").ifEmpty { "Off" }
         Group {
             val dns = dnsLabel(s.dnsUrl).let { if (s.tsOn && s.tsDns) "Tailscale, then $it" else it }

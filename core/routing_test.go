@@ -153,6 +153,11 @@ func TestUnknownRouteMode(t *testing.T) {
 	if _, err := newState(`{"routeMode":"tor"}`); err == nil {
 		t.Error("an unknown route mode must be rejected, not go direct")
 	}
+	// Nor may one that newState lets through but route doesn't handle.
+	s := &state{cfg: config{RouteMode: "tor", RouteAll: true}}
+	if _, rt, err := upstreamDial(s, 1, netip.MustParseAddrPort("192.0.2.1:443")); err != errNoRoute {
+		t.Errorf("went %q, err %v", rt, err)
+	}
 }
 
 // Swapping settings while flows are dialing must neither panic nor let routed flows out directly.

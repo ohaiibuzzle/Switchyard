@@ -262,7 +262,7 @@ fun AppsScreen(s: Settings) {
                     modifier = Modifier.selectable(opt == current, role = Role.RadioButton) { s.setAccess(a.uid, a.pkg, opt); close() },
                 )
             }
-            if (s.routeMode != "off" && current != Access.Bypass) {
+            if (s.routeMode != RouteMode.Off && current != Access.Bypass) {
                 HorizontalDivider()
                 val title = "Route ${routeSummary(s).replaceFirstChar { it.lowercase() }}"
                 if (pickRoutes) SwitchRow(Icons.Rounded.Public, title, checked = a.uid in proxied) { s.routedUids = proxied.toggle(a.uid) }
@@ -276,9 +276,8 @@ fun AppsScreen(s: Settings) {
     }
 }
 
-fun routeSummary(s: Settings) = when (s.routeMode) {
-    "proxy" -> "Through a proxy"; "wg" -> "Through ${s.activeWg()?.name ?: "WireGuard"}"; "exit" -> "Through a Tailscale exit node"; else -> "Directly"
-}
+fun routeSummary(s: Settings) =
+    if (s.routeMode == RouteMode.WireGuard) "Through ${s.activeWg()?.name ?: "WireGuard"}" else s.routeMode.title
 
 fun adBlockSummary(s: Settings) = s.lists.size.let { if (s.adblock) "On · $it ${if (it == 1) "list" else "lists"}" else "Off" }
 
@@ -405,36 +404,33 @@ fun RouteGroup(s: Settings) {
     val savedProxy = s.proxyUrl
     var proxy by remember(savedProxy) { mutableStateOf(savedProxy) }
     Group {
-        listOf(
-            Triple("off", "Directly", null),
-            Triple("proxy", "Through a proxy", "TCP only. QUIC is blocked, other UDP goes direct"),
-            Triple("wg", "Through WireGuard", null),
-            Triple("exit", "Through a Tailscale exit node", if (s.tsOn) null else "Turn on Tailscale first"),
-        ).forEach { (key, title, sub) ->
-            val enabled = key != "exit" || s.tsOn
+        RouteMode.entries.forEach { m ->
+            val enabled = m != RouteMode.Exit || s.tsOn
+            val sub = if (enabled) m.sub else "Turn on Tailscale first"
             ListItem(
-                headlineContent = { Text(title) }, supportingContent = sub?.let { { Text(it) } },
-                trailingContent = { RadioButton(mode == key, null, enabled = enabled) },
+                headlineContent = { Text(m.title) }, supportingContent = sub?.let { { Text(it) } },
+                trailingContent = { RadioButton(mode == m, null, enabled = enabled) },
                 colors = rowColors,
-                modifier = Modifier.selectable(mode == key, enabled, Role.RadioButton) { s.routeMode = key },
+                modifier = Modifier.selectable(mode == m, enabled, Role.RadioButton) { s.routeMode = m },
             )
         }
     }
-    if (mode != "off") Group {
+    if (mode != RouteMode.Off) Group {
         SwitchRow(Icons.Rounded.Apps, "Route all apps", if (s.routeAll) null else "Choose apps in the Apps tab", s.routeAll) { s.routeAll = it }
     }
     when (mode) {
-        "proxy" -> Group("Proxy") {
+        RouteMode.Off -> {}
+        RouteMode.Proxy -> Group("Proxy") {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(proxy, { proxy = it }, Modifier.fillMaxWidth(), label = { Text("Proxy address") },
                     placeholder = { Text("socks5://host:port or http://host:port") }, singleLine = true)
                 FilledTonalButton({ s.proxyUrl = proxy.trim() }) { Text("Save") }
             }
         }
-        "wg" -> Group("WireGuard configs") { WgProfiles(s) }
-        "exit" -> Group("Exit node") { ExitNodes(s) }
+        RouteMode.WireGuard -> Group("WireGuard configs") { WgProfiles(s) }
+        RouteMode.Exit -> Group("Exit node") { ExitNodes(s) }
     }
-    if (mode == "wg" || mode == "exit") Hint("DNS doesn't go through the tunnel.")
+    if (mode == RouteMode.WireGuard || mode == RouteMode.Exit) Hint("DNS doesn't go through the tunnel.")
 }
 
 @Composable
