@@ -18,19 +18,18 @@ type domainSet map[string]struct{}
 func normName(name string) string { return strings.TrimSuffix(strings.ToLower(name), ".") }
 
 // has reports whether name or any parent domain is in the set.
-func (s domainSet) has(name string) bool {
+func (s domainSet) has(name string) bool { return s.match(name) != "" }
+
+// match returns the most specific entry covering name (itself or its nearest parent), or "".
+func (s domainSet) match(name string) string {
 	name = normName(name)
 	for name != "" {
 		if _, ok := s[name]; ok {
-			return true
+			return name
 		}
-		i := strings.IndexByte(name, '.')
-		if i < 0 {
-			return false
-		}
-		name = name[i+1:]
+		_, name, _ = strings.Cut(name, ".")
 	}
-	return false
+	return ""
 }
 
 // parseList accepts hosts files, plain domain lists and adblock `||domain^` rules.

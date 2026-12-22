@@ -14,17 +14,20 @@ func TestDNSDecision(t *testing.T) {
 	s := &state{
 		cfg:       config{BlockBypass: true},
 		blocklist: domains([]string{"ads.example", "tracker.example"}),
-		allow:     domains([]string{"cdn.ads.example", "dns.google"}),
-		block:     domains([]string{"Social.Example."}),
+		allow:     domains([]string{"cdn.ads.example", "dns.google", "site.example", "ok.social.example"}),
+		block:     domains([]string{"Social.Example.", "ads.site.example"}),
 	}
 	for name, want := range map[string]string{
-		"x.ads.example":      "adblock",
-		"cdn.ads.example":    "", // allow beats the ad list
-		"a.cdn.ads.example":  "",
-		"dns.google":         "", // allow beats the bypass list
-		"cloudflare-dns.com": "bypass",
-		"m.social.example.":  "rule",
-		"example.org":        "",
+		"x.ads.example":       "adblock",
+		"cdn.ads.example":     "", // allow beats the ad list
+		"a.cdn.ads.example":   "",
+		"dns.google":          "", // allow beats the bypass list
+		"cloudflare-dns.com":  "bypass",
+		"m.social.example.":   "rule",
+		"www.site.example":    "",
+		"a.ads.site.example":  "rule", // the more specific rule wins, whichever it is
+		"a.ok.social.example": "",
+		"example.org":         "",
 	} {
 		if got := dnsDecision(s, name); got != want {
 			t.Errorf("%s: got %q want %q", name, got, want)

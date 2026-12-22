@@ -162,12 +162,13 @@ func upstreamDial(s *state, uid int, dst netip.AddrPort) (net.Conn, string, erro
 }
 
 // dnsDecision returns why a name is blocked, or "" to resolve it.
-// The user's allow rules beat every list; their block rules join them.
+// The user's rules beat every list, and the most specific one wins; Settings.kt's rule mirrors this.
 func dnsDecision(s *state, name string) string {
+	allow, block := s.allow.match(name), s.block.match(name)
 	switch {
-	case s.allow.has(name):
+	case len(allow) > len(block):
 		return ""
-	case s.block.has(name):
+	case block != "":
 		return "rule"
 	case s.blocklist.has(name):
 		return "adblock"

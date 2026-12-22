@@ -111,6 +111,14 @@ class Settings private constructor(ctx: Context) {
         if (!prefs.contains("routeAll")) prefs.edit { putBoolean("routeAll", prefs.getStringSet("proxied", null).isNullOrEmpty()) }
         // The SNI split switch became one choice of tlsMethod.
         if (prefs.contains("sniSplit")) prefs.edit { putString("tlsMethod", if (prefs.getBoolean("sniSplit", false)) "split" else ""); remove("sniSplit") }
+        // Rules used to be stored as typed. Core reads "*.example.com" as example.com, so lookups here must find it as that too.
+        fun stored(k: String) = prefs.getStringSet(k, emptySet())!!.associateWith { ipRule(it) ?: domainRule(it) ?: it }
+        val allow = stored(ALLOW_RULES)
+        val block = stored(BLOCK_RULES)
+        // Where both lists now name the same entry, the one already in core's form wins: only that one ever worked. Else block.
+        val allowed = allow.filter { (raw, rule) -> rule !in block.values || raw == rule && rule !in block }.values.toSet()
+        val blocked = block.values.toSet() - allowed
+        if (allowed != allow.keys || blocked != block.keys) prefs.edit { putStringSet(ALLOW_RULES, allowed); putStringSet(BLOCK_RULES, blocked) }
         prefs.registerOnSharedPreferenceChangeListener(onChange)
     }
 
@@ -180,12 +188,10 @@ class Settings private constructor(ctx: Context) {
 
     fun setDns(url: String, bootstrap: String) = write { putString("dnsUrl", url); putString("dnsBootstrap", bootstrap) }
 
-    /** The rule deciding domain [name], and the entry holding it (maybe a parent's). Mirrors core's dnsDecision: any allow beats any block. */
+    /** The rule deciding domain [name], and the entry holding it (maybe a parent's). Mirrors core's dnsDecision: the most specific one wins. */
     fun rule(name: String): Pair<Rule, String?> {
-        val chain = generateSequence(name) { it.substringAfter('.', "").ifEmpty { null } }
-        chain.firstOrNull { it in allowDomains }?.let { return Rule.Allow to it }
-        chain.firstOrNull { it in blockRules }?.let { return Rule.Block to it }
-        return Rule.Default to null
+        val by = generateSequence(name) { it.substringAfter('.', "").ifEmpty { null } }.firstOrNull { it in blockRules || it in allowDomains }
+        return (if (by == null) Rule.Default else if (by in blockRules) Rule.Block else Rule.Allow) to by
     }
 
     /** Sets [entry]'s own rule (from [domainRule] or [ipRule]); an entry is allowed or blocked, never both. */
