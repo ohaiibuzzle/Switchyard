@@ -439,7 +439,7 @@ func forwardUDP(s *state, c *udpFlow, uid int, src, dst netip.AddrPort) {
 	rt, key := s.route(uid, dst), natKey{src: src}
 	switch rt {
 	case viaTailscale, viaExit:
-		forwardTailscaleUDP(s.ts, rt, c, uid, dst)
+		forwardTailscaleUDP(s, rt, c, uid, dst)
 		return
 	case viaWG:
 		key.wg = s.wg
@@ -471,8 +471,8 @@ func forwardUDP(s *state, c *udpFlow, uid int, src, dst netip.AddrPort) {
 
 // shortcut: a socket per destination, as tsnet can't send to any address from one; direct
 // connections between apps over an exit node may fail, revisit if tsnet learns to.
-func forwardTailscaleUDP(ts *tsNode, rt via, c *udpFlow, uid int, dst netip.AddrPort) {
-	out, err := ts.dial("udp", dst)
+func forwardTailscaleUDP(s *state, rt via, c *udpFlow, uid int, dst netip.AddrPort) {
+	out, err := s.tsDial(rt, "udp", dst)
 	logFlow(uid, "udp", dst, "allow", string(rt), err)
 	if err != nil {
 		return

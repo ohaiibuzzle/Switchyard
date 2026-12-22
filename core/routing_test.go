@@ -106,6 +106,36 @@ func TestBlockReason(t *testing.T) {
 	}
 }
 
+// A bad exit node refuses internet traffic, but the tailnet and its DNS keep the running node.
+func TestBrokenExitNodeKeepsTailnet(t *testing.T) {
+	defer tsFor("", "", "", "")
+	js, _ := json.Marshal(map[string]any{
+		"dnsUpstream": "https://dns.example/dns-query", "dnsBootstrap": []string{"192.0.2.53"}, "routeAll": true, "routeMode": "exit",
+		"tsDir": t.TempDir(), "tsControlUrl": "http://127.0.0.1:1", "tsExitNode": "100.64.0", "tsDns": true,
+	})
+	s, err := newState(string(js))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.up.Close()
+	if len(s.problems) != 1 || !strings.HasPrefix(s.problems[0], "Exit node: ") {
+		t.Errorf("problems %q", s.problems)
+	}
+	if _, rt, err := upstreamDial(s, 1, netip.MustParseAddrPort("192.0.2.1:443")); rt != viaExit || err == nil || err != s.exitErr {
+		t.Errorf("internet went %q, err %v", rt, err)
+	}
+	if s.ts == nil || s.ts != tsCur.Load() || s.ts.err != nil {
+		t.Error("lost the running node")
+	}
+	// The tailnet dial may fail, as nobody is signed in, but not because of the exit node.
+	if _, rt, err := upstreamDial(s, 1, netip.MustParseAddrPort("100.64.0.9:80")); rt != viaTailscale || err == s.exitErr {
+		t.Errorf("tailnet went %q, err %v", rt, err)
+	}
+	if _, ok := s.up.(tsUpstream); !ok {
+		t.Error("lost Tailscale DNS")
+	}
+}
+
 // One bad setting must be reported and refuse its own traffic, not reject the rest.
 func TestBrokenPartsFailClosed(t *testing.T) {
 	defer tsFor("", "", "", "")

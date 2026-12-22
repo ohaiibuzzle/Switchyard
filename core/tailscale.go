@@ -106,9 +106,16 @@ func (t *tsNode) dial(network string, dst netip.AddrPort) (net.Conn, error) {
 	return d.UserDial(ctx, network, dst.String())
 }
 
-// useExit sends the node's internet traffic through the exit node with this IP, or none for the zero Addr.
+// useExit sends the node's internet traffic through the exit node with this IP, or none for "".
 // The node is kept, so changing it doesn't drop tailnet connections or need a new login.
-func (t *tsNode) useExit(a netip.Addr) error {
+func (t *tsNode) useExit(ip string) error {
+	var a netip.Addr
+	if ip != "" {
+		var err error
+		if a, err = netip.ParseAddr(ip); err != nil {
+			return err
+		}
+	}
 	if t.exitSet && a == t.exit {
 		return nil
 	}
@@ -118,6 +125,7 @@ func (t *tsNode) useExit(a netip.Addr) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	t.exitSet = false // a failed edit may still have been applied
 	// Clearing the ID too: Tailscale swaps a set IP for the node's ID, which is what's saved.
 	if _, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{ExitNodeIP: a}, ExitNodeIPSet: true, ExitNodeIDSet: true}); err != nil {
 		return err

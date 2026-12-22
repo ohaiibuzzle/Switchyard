@@ -83,6 +83,7 @@ type state struct {
 	tlsPlan   sendPlan // how a cut ClientHello's head goes out
 	wg        *wgTunnel
 	ts        *tsNode
+	exitErr   error    // why the exit node isn't the one asked for; its flows are refused, the tailnet's are not
 	problems  []string // "What: why" for each selected part that can't run, and so refuses its traffic
 }
 
@@ -165,7 +166,7 @@ func upstreamDial(s *state, uid int, dst netip.AddrPort) (c net.Conn, rt via, er
 	rt = s.route(uid, dst)
 	switch rt {
 	case viaTailscale, viaExit:
-		c, err = s.ts.dial("tcp", dst)
+		c, err = s.tsDial(rt, "tcp", dst)
 	case viaWG:
 		c, err = s.wg.dial(dst)
 	case viaProxy:
@@ -176,6 +177,14 @@ func upstreamDial(s *state, uid int, dst netip.AddrPort) (c net.Conn, rt via, er
 		err = errNoRoute
 	}
 	return c, rt, err
+}
+
+// tsDial refuses exit node flows after a failed switch, since the node may still use the previous exit node.
+func (s *state) tsDial(rt via, network string, dst netip.AddrPort) (net.Conn, error) {
+	if rt == viaExit && s.exitErr != nil {
+		return nil, s.exitErr
+	}
+	return s.ts.dial(network, dst)
 }
 
 // dnsDecision returns why a name is blocked, or "" to resolve it.
@@ -251,16 +260,7 @@ func openTS(c config) (*tsNode, error) {
 	if err == nil && ts == nil && c.RouteMode == modeExit {
 		err = errors.New("the exit node needs Tailscale turned on")
 	}
-	if err != nil || ts == nil {
-		return nil, err
-	}
-	var exit netip.Addr // zero = no exit node
-	if c.RouteMode == modeExit && c.TSExitNode != "" {
-		if exit, err = netip.ParseAddr(c.TSExitNode); err != nil {
-			return nil, fmt.Errorf("exit node %q: %w", c.TSExitNode, err)
-		}
-	}
-	return ts, ts.useExit(exit)
+	return ts, err
 }
 
 // newState applies the settings. Only malformed JSON or an unknown route mode fails: a part that can't run is listed in
@@ -308,8 +308,17 @@ func newState(js string) (*state, error) {
 	if s.ts, err = openTS(c); err != nil {
 		problem("Tailscale", err)
 		s.ts = &tsNode{err: err}
-	} else if s.ts != nil && c.TSDNS {
-		s.up = tsUpstream{s.ts.queryDNS, s.up}
+	} else if s.ts != nil {
+		exit := "" // none
+		if c.RouteMode == modeExit {
+			exit = c.TSExitNode
+		}
+		if s.exitErr = s.ts.useExit(exit); s.exitErr != nil {
+			problem("Exit node", s.exitErr)
+		}
+		if c.TSDNS {
+			s.up = tsUpstream{s.ts.queryDNS, s.up}
+		}
 	}
 	return s, nil
 }
