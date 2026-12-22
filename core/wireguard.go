@@ -40,10 +40,28 @@ func wgKey(b64 string) (string, error) {
 	return hex.EncodeToString(k), nil
 }
 
-// parseWG reads a wg-quick style config. DNS, Table and Pre/PostUp are ignored:
-// DNS is ours, and there is no kernel interface to script.
+// awgKeys maps AmneziaWG's [Interface] settings to UAPI; IpcSet validates the values.
+var awgKeys = map[string]string{
+	"jc": "jc", "jmin": "jmin", "jmax": "jmax",
+	"s1": "s1", "s2": "s2", "s3": "s3", "s4": "s4",
+	"h1": "h1", "h2": "h2", "h3": "h3", "h4": "h4",
+	"i1": "i1", "i2": "i2", "i3": "i3", "i4": "i4", "i5": "i5",
+	"contentpaddingaddition": "content_padding_addition",
+	"rekeyaftertime":         "rekey_after_time",
+	"rekeytimeout":           "rekey_timeout",
+	"rejectaftertime":        "reject_after_time",
+	"keepalivetimeout":       "keepalive_timeout",
+	"maxhandshakeattempts":   "max_handshake_attempts",
+	"randomtrailers":         "random_trailers",
+	"disablecookies":         "disable_cookies",
+}
+
+var onOff = map[string]string{"on": "1", "yes": "1", "off": "0", "no": "0"}
+
+// parseWG reads a wg-quick style config. Settings for DNS (ours) and for a kernel interface (we have
+// none) are ignored; an unknown one is an error, since a misspelled AllowedIPs would bypass the tunnel.
 func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig, error) {
-	c := &wgConfig{mtu: 1420}
+	c := &wgConfig{mtu: 1280} // what the official Android apps default to; fits mobile networks
 	// UAPI wants device keys before the first public_key, so the sections build separately.
 	var dev strings.Builder
 	var peer *wgPeer
@@ -80,7 +98,17 @@ func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig
 			}
 			return out
 		}
+		if uapi := awgKeys[k]; uapi != "" && section == "interface" {
+			if b, ok := onOff[strings.ToLower(v)]; ok {
+				v = b
+			}
+			fmt.Fprintf(&dev, "%s=%s\n", uapi, v)
+			continue
+		}
 		switch section + "." + k {
+		case "interface.dns", "interface.listenport", "interface.table", "interface.fwmark", "interface.saveconfig",
+			"interface.preup", "interface.postup", "interface.predown", "interface.postdown",
+			"interface.includedapplications", "interface.excludedapplications":
 		case "interface.privatekey":
 			h, err := wgKey(v)
 			if err != nil {
@@ -88,12 +116,12 @@ func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig
 			}
 			fmt.Fprintf(&dev, "private_key=%s\nreplace_peers=true\n", h)
 			hasKey = true
-		case "interface.jc", "interface.jmin", "interface.jmax",
-			"interface.s1", "interface.s2", "interface.s3", "interface.s4",
-			"interface.h1", "interface.h2", "interface.h3", "interface.h4",
-			"interface.i1", "interface.i2", "interface.i3", "interface.i4", "interface.i5":
-			// AmneziaWG obfuscation; IpcSet validates the values.
-			fmt.Fprintf(&dev, "%s=%s\n", k, v)
+		case "interface.headerprotectionkey":
+			h, err := wgKey(v)
+			if err != nil {
+				return nil, fmt.Errorf("HeaderProtectionKey: %w", err)
+			}
+			fmt.Fprintf(&dev, "header_protection_key=%s\n", h)
 		case "interface.address":
 			for _, a := range list() {
 				p, err := netip.ParsePrefix(a)
@@ -155,10 +183,9 @@ func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig
 			if strings.EqualFold(v, "off") {
 				v = "0"
 			}
-			if _, err := strconv.Atoi(v); err != nil {
-				return nil, fmt.Errorf("bad PersistentKeepalive %q", v)
-			}
-			fmt.Fprintf(&peer.uapi, "persistent_keepalive_interval=%s\n", v)
+			fmt.Fprintf(&peer.uapi, "persistent_keepalive_interval=%s\n", v) // AmneziaWG also takes a range, "25-35"
+		default:
+			return nil, fmt.Errorf("unknown setting %q on line %d", k, n)
 		}
 	}
 	ok := hasKey && len(c.addrs) != 0 && len(c.peers) != 0
@@ -169,6 +196,9 @@ func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig
 	}
 	if !ok {
 		return nil, fmt.Errorf("config needs [Interface] PrivateKey and Address, then a [Peer] with PublicKey")
+	}
+	if len(c.allowed) == 0 {
+		return nil, errors.New("no AllowedIPs, so nothing would use the tunnel")
 	}
 	c.uapi = dev.String()
 	return c, nil

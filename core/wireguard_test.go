@@ -342,3 +342,63 @@ func TestWireGuardCloseUnderLoad(t *testing.T) {
 		tun.dev.Close()
 	}
 }
+
+func TestParseWGSettings(t *testing.T) {
+	priv, pub := keypair(t)
+	conf := func(iface, peer string) string {
+		return fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.0.0.2\n%s\n[Peer]\nPublicKey=%s\nEndpoint=192.0.2.1:1\n%s\n", b64(priv), iface, b64(pub), peer)
+	}
+	const all = "AllowedIPs=0.0.0.0/0"
+	for name, bad := range map[string]string{
+		"misspelled AllowedIPs": conf("", "AllowedIP=0.0.0.0/0"),
+		"no AllowedIPs":         conf("", ""),
+		"unknown interface key": conf("Jx=4", all),
+		"peer key in interface": conf(all, all),
+	} {
+		if _, err := parseWG(bad, nil); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+	// Every setting the official AmneziaWG app knows must reach the device, which validates it.
+	c, err := parseWG(conf(`DNS = 1.1.1.1, corp.example
+ListenPort = 51820
+PostUp = iptables -A FORWARD -i %i -j ACCEPT
+ExcludedApplications = com.example
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 15
+S2 = 18
+S3 = 20
+S4 = 23
+H1 = 100-200
+H2 = 300
+H3 = 400
+H4 = 500
+I1 = <b 0xc0ff><r 16>
+HeaderProtectionKey = `+b64(priv)+`
+ContentPaddingAddition = 1-16
+RekeyAfterTime = 100-120
+RekeyTimeout = 5
+RejectAfterTime = 180
+KeepaliveTimeout = 10
+MaxHandshakeAttempts = 18
+RandomTrailers = on
+DisableCookies = off`, all+"\nPersistentKeepalive=25-35"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.mtu != 1280 {
+		t.Errorf("default MTU %d", c.mtu)
+	}
+	tun, err := startWG(c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.dev.Close()
+	for _, want := range []string{"random_trailers=1\n", "disable_cookies=0\n", "persistent_keepalive_interval=25-35\n", "header_protection_key=" + hex.EncodeToString(priv)} {
+		if !strings.Contains(c.uapi, want) {
+			t.Errorf("uapi lacks %q", want)
+		}
+	}
+}
