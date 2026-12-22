@@ -3,8 +3,10 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -353,5 +355,32 @@ func TestResolveReplySize(t *testing.T) {
 		if m.Unpack(resolve(b, 1, true)) != nil || m.Rcode != dns.RcodeFormatError || up.asked != asked {
 			t.Errorf("%d questions: rcode %d, forwarded %v", len(q.Question), m.Rcode, up.asked != asked)
 		}
+	}
+}
+
+// A flow that new settings block while it starts must not go on to dial by the old ones.
+func TestFlowBlockedWhileStarting(t *testing.T) {
+	oldCb, oldCur := cb.Load(), cur.Load()
+	cb.Store(nil)
+	defer func() { cb.Store(oldCb); cur.Store(oldCur) }()
+	st := newLoopStack(t)
+	var wq waiter.Queue
+	ep, e := st.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := ep.Bind(tcpip.FullAddress{}); e != nil {
+		t.Fatal(e)
+	}
+	_, ips := splitRules([]string{"192.0.2.0/24"})
+	before := &state{ts: &tsNode{err: errors.New("dialled")}, cfg: config{RouteMode: modeExit, RouteAll: true}}
+	cur.Store(&state{blockIPs: ips, cfg: config{Log: true}})
+	evMu.Lock()
+	seq := evSeq
+	evMu.Unlock()
+	handleUDP(before, &udpFlow{UDPConn: gonet.NewUDPConn(&wq, ep), ep: ep, wq: &wq},
+		netip.MustParseAddrPort("10.111.0.1:5000"), netip.MustParseAddrPort("192.0.2.1:9999"))
+	if log := Events(seq); !strings.Contains(log, `"block"`) || strings.Contains(log, "dialled") {
+		t.Errorf("want a block and no dial, got %s", log)
 	}
 }

@@ -213,9 +213,10 @@ func onTCP(r *tcp.ForwarderRequest) {
 	if dst.Port() == 53 {
 		if c := accept(r); c != nil {
 			f.close = func() { reset(c) }
-			track(s, f)
 			defer untrack(f)
-			serveDNSTCP(c, uid)
+			if track(s, f) {
+				serveDNSTCP(c, uid)
+			}
 		}
 		return
 	}
@@ -233,9 +234,10 @@ func onTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 	f.close = func() { reset(c); reset(out) }
-	track(s, f)
 	defer untrack(f)
-	forwardTCP(s, c, out, dst)
+	if track(s, f) {
+		forwardTCP(s, c, out, dst)
+	}
 }
 
 // tcpConn adds net.TCPConn's SetLinger to gonet's conn, for reset.
@@ -282,8 +284,10 @@ func handleUDP(s *state, c *udpFlow, src, dst netip.AddrPort) {
 	uid, why := verdict(s, unix.IPPROTO_UDP, src, dst)
 	c.touch()
 	f := &flow{proto: unix.IPPROTO_UDP, src: src, dst: dst, uid: uid, udp: c, blocked: why != "", close: func() { c.Close() }}
-	track(s, f)
 	defer untrack(f)
+	if !track(s, f) {
+		return
+	}
 	switch {
 	case why != "":
 		// Swallow the flow until it goes quiet, so retransmits hit this endpoint

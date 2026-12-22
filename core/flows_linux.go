@@ -60,7 +60,8 @@ var (
 )
 
 // track registers a flow judged under s, and judges it again if the settings changed meanwhile.
-func track(s *state, f *flow) {
+// False means that ended it, so the caller must not go on under s.
+func track(s *state, f *flow) bool {
 	flowsMu.Lock()
 	var idlest *flow
 	if f.udp != nil {
@@ -81,10 +82,12 @@ func track(s *state, f *flow) {
 	}
 	switch now := cur.Load(); now {
 	case s:
+		return true
 	case nil:
 		f.close()
+		return false
 	default:
-		f.recheck(now)
+		return f.recheck(now)
 	}
 }
 
@@ -129,19 +132,21 @@ func recheckFlows(s *state) {
 	}
 }
 
-func (f *flow) recheck(s *state) {
+// recheck reports whether f stays open.
+func (f *flow) recheck(s *state) bool {
 	uid := f.uid
 	if uid < 0 { // nobody needed the owner when it started
 		uid = owner(s, f.proto, f.src, f.dst)
 	}
 	why := s.blockReason(uid, f.proto == unix.IPPROTO_UDP, f.dst)
 	if (why != "") == f.blocked {
-		return
+		return true
 	}
 	if why != "" {
 		logFlow(uid, protoName(f.proto), f.dst, "block", why, nil)
 	}
 	f.close()
+	return false
 }
 
 // reset closes c so that its peer sees an error, not a clean end that makes cut-off data look complete.
