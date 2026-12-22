@@ -165,7 +165,7 @@ class Settings private constructor(ctx: Context) {
     var tsControlUrl by str("tsControlUrl")
     var tsAuthKey by str("tsAuthKey")
     var tsDns by bool("tsDns")
-    var tsOn by bool("tsOn")
+    var tsOn by bool("tsOn"); private set // write through setTailscale
     var tsExitNode by str("tsExitNode") // Tailscale IP of the picked exit node
 
     /** How many traffic-disguise options are on. */
@@ -204,6 +204,12 @@ class Settings private constructor(ctx: Context) {
     var routeMode: String
         get() = read { getString("routeMode", null) ?: if (getBoolean("proxyOn", false)) "proxy" else "off" }
         set(v) = write { putString("routeMode", v) }
+
+    /** Turning Tailscale off also leaves exit mode, visibly, rather than the exit node refusing all traffic. */
+    fun setTailscale(on: Boolean) = write {
+        putBoolean("tsOn", on)
+        if (!on && routeMode == "exit") putString("routeMode", "off")
+    }
 
     fun wgProfiles(): List<WgProfile> {
         val raw = read { getString("wgProfiles", null) }
@@ -246,10 +252,9 @@ class Settings private constructor(ctx: Context) {
         put("blockQuic", blockQuic)
         put("fakeQuic", fakeQuic)
         put("fakeTtl", fakeTtl)
-        put("proxyOn", routeMode == "proxy")
-        put("proxyUrl", if (routeMode == "proxy") proxyUrl else "")
-        put("wgOn", routeMode == "wg")
-        put("wgConf", if (routeMode == "wg") activeWg()?.conf.orEmpty() else "")
+        put("routeMode", routeMode)
+        put("proxyUrl", proxyUrl)
+        put("wgConf", activeWg()?.conf.orEmpty())
         put("routeAll", routeAll)
         put("routeUids", JSONArray(routedUids.toList()))
         put("allowDomains", JSONArray(allowDomains.toList()))
@@ -261,9 +266,7 @@ class Settings private constructor(ctx: Context) {
         put("tsControlUrl", tsControlUrl)
         put("tsAuthKey", tsAuthKey)
         put("tsDns", tsOn && tsDns)
-        val exit = tsOn && routeMode == "exit"
-        put("tsExit", exit)
-        put("tsExitNode", if (exit) tsExitNode else "")
+        put("tsExitNode", tsExitNode)
     }.toString()
 
     /**

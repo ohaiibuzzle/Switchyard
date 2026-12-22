@@ -25,10 +25,7 @@ fun TailscaleScreen(s: Settings) {
     val on = s.tsOn
     ScreenColumn {
         Group {
-            SwitchRow(Icons.Rounded.Hub, "Use Tailscale", "Reach your tailnet devices", on) { v ->
-                s.tsOn = v
-                if (!v && s.routeMode == "exit") s.routeMode = "off" // visibly, rather than the exit node quietly not applying
-            }
+            SwitchRow(Icons.Rounded.Hub, "Use Tailscale", "Reach your tailnet devices", on) { s.setTailscale(it) }
             if (on) TsStatus()
         }
         if (on) {

@@ -21,35 +21,34 @@ func TestInTailnet(t *testing.T) {
 		}
 	}
 	s := &state{} // Tailscale off: nothing goes to the tailnet
-	if ts, _ := viaTS(s, 1, netip.MustParseAddrPort("100.64.0.1:80")); ts != nil {
-		t.Error("viaTS with Tailscale off")
+	if rt := s.route(1, netip.MustParseAddrPort("100.64.0.1:80")); rt != "direct" {
+		t.Errorf("route %q with Tailscale off", rt)
 	}
 }
 
-func TestViaTSExitNode(t *testing.T) {
+func TestRouteExitNode(t *testing.T) {
 	node := &tsNode{}
 	tailnet, public := netip.MustParseAddrPort("100.64.0.1:80"), netip.MustParseAddrPort("1.1.1.1:443")
 	for _, c := range []struct {
 		name   string
-		exit   bool
+		mode   string
 		all    bool
 		routed []int
 		uid    int
 		dst    netip.AddrPort
-		want   string // route name, "" for not through Tailscale
+		want   string // route name
 	}{
-		{"tailnet, no exit node", false, true, nil, 1, tailnet, "tailscale"},
-		{"internet, no exit node", false, true, nil, 1, public, ""},
-		{"internet, exit node, all apps", true, true, nil, 1, public, "exit node"},
-		{"internet, exit node, none picked", true, false, nil, 1, public, ""},
-		{"internet, exit node, app picked", true, false, []int{1}, 1, public, "exit node"},
-		{"internet, exit node, app not picked", true, false, []int{2}, 1, public, ""},
-		{"tailnet, exit node, app not picked", true, false, []int{2}, 1, tailnet, "tailscale"}, // the tailnet is for every app
+		{"tailnet, no exit node", "off", true, nil, 1, tailnet, "tailscale"},
+		{"internet, no exit node", "off", true, nil, 1, public, "direct"},
+		{"internet, exit node, all apps", "exit", true, nil, 1, public, "exit node"},
+		{"internet, exit node, none picked", "exit", false, nil, 1, public, "direct"},
+		{"internet, exit node, app picked", "exit", false, []int{1}, 1, public, "exit node"},
+		{"internet, exit node, app not picked", "exit", false, []int{2}, 1, public, "direct"},
+		{"tailnet, exit node, app not picked", "exit", false, []int{2}, 1, tailnet, "tailscale"}, // the tailnet is for every app
 	} {
-		s := &state{ts: node, cfg: config{TSExit: c.exit, RouteAll: c.all}, routed: set(c.routed)}
-		ts, got := viaTS(s, c.uid, c.dst)
-		if got != c.want || (ts != nil) != (c.want != "") {
-			t.Errorf("%s: route %q (node %v), want %q", c.name, got, ts != nil, c.want)
+		s := &state{ts: node, cfg: config{RouteMode: c.mode, RouteAll: c.all}, routed: set(c.routed)}
+		if got := s.route(c.uid, c.dst); got != c.want {
+			t.Errorf("%s: route %q, want %q", c.name, got, c.want)
 		}
 	}
 }

@@ -211,9 +211,9 @@ func loopback(t *testing.T, iface string) {
 		t.Fatal("same config must reuse the running tunnel")
 	}
 
-	s := &state{wg: tun, cfg: config{RouteAll: true}}
+	s := &state{wg: tun, cfg: config{RouteMode: "wg", RouteAll: true}}
 	dst := netip.MustParseAddrPort("10.9.0.1:7")
-	if viaWG(s, 1, netip.MustParseAddrPort("1.1.1.1:443")) != nil {
+	if s.route(1, netip.MustParseAddrPort("1.1.1.1:443")) != "direct" {
 		t.Fatal("dst outside AllowedIPs must go direct")
 	}
 	c, rt, err := upstreamDial(s, 1, dst)
@@ -419,7 +419,7 @@ func TestWireGuardBrokenConfig(t *testing.T) {
 	defer wgFor(false, "")
 	web := netip.MustParseAddrPort("192.0.2.1:443")
 	load := func(conf string) *state {
-		js, _ := json.Marshal(map[string]any{"dnsUpstream": "https://dns.example/dns-query", "dnsBootstrap": []string{"192.0.2.53"}, "wgOn": true, "wgConf": conf, "routeUids": []int{7}})
+		js, _ := json.Marshal(map[string]any{"dnsUpstream": "https://dns.example/dns-query", "dnsBootstrap": []string{"192.0.2.53"}, "routeMode": "wg", "wgConf": conf, "routeUids": []int{7}})
 		s, err := newState(string(js))
 		if err != nil {
 			t.Fatalf("a bad tunnel must not reject the whole config: %v", err)
@@ -429,13 +429,13 @@ func TestWireGuardBrokenConfig(t *testing.T) {
 	}
 	for _, conf := range []string{"", "[Interface]\nnonsense"} {
 		s := load(conf)
-		if c, err := viaWG(s, 7, web).dial(web); err == nil || c != nil {
+		if c, rt, err := upstreamDial(s, 7, web); err == nil || c != nil || rt != "wireguard" {
 			t.Errorf("%q: tcp flow must be refused", conf)
 		}
-		if c, err := viaWG(s, 7, web).listenUDP(false); err == nil || c != nil {
+		if c, err := s.wg.listenUDP(false); err == nil || c != nil {
 			t.Errorf("%q: udp flow must be refused", conf)
 		}
-		if viaWG(s, 8, web) != nil {
+		if s.route(8, web) != "direct" {
 			t.Errorf("%q: an app that isn't routed must go direct", conf)
 		}
 		if len(s.problems) != 1 || WgHandshakeAge() != -2 {

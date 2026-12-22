@@ -55,11 +55,11 @@ func TestNeedsUID(t *testing.T) {
 		{"DNS", state{}, 53, true},
 		{"logging", state{cfg: config{Log: true}}, 443, true},
 		{"blocked apps", state{blocked: apps}, 443, true},
-		{"selected apps without backend", state{routed: apps}, 443, true},
-		{"selective proxy", state{routed: apps, proxy: directDial}, 443, true},
-		{"selective WireGuard", state{routed: apps, wg: &wgTunnel{}}, 443, true},
-		{"selective exit node", state{routed: apps, ts: &tsNode{}, cfg: config{TSExit: true}}, 443, true},
-		{"all apps", state{routed: apps, cfg: config{RouteAll: true}}, 443, false},
+		{"selected apps without a route", state{routed: apps, cfg: config{RouteMode: "off"}}, 443, false},
+		{"selective proxy", state{routed: apps, cfg: config{RouteMode: "proxy"}}, 443, true},
+		{"selective WireGuard", state{routed: apps, cfg: config{RouteMode: "wg"}}, 443, true},
+		{"selective exit node", state{routed: apps, cfg: config{RouteMode: "exit"}}, 443, true},
+		{"all apps", state{routed: apps, cfg: config{RouteMode: "proxy", RouteAll: true}}, 443, false},
 		{"all apps with blocking", state{blocked: apps, cfg: config{RouteAll: true}}, 443, true},
 		{"all apps with logging", state{cfg: config{RouteAll: true, Log: true}}, 443, true},
 	} {
@@ -86,17 +86,17 @@ func TestBlockReason(t *testing.T) {
 		"unknown while blocking":      {state{blocked: apps}, -1, true, web, "unknown"},
 		"unknown DNS":                 {state{blocked: apps}, -1, true, port53, ""},
 		"unknown, nothing per app":    {state{}, -1, true, web, ""},
-		"unknown, picked for proxy":   {state{routed: apps, proxy: directDial}, -1, true, web, "unknown"},
+		"unknown, picked for proxy":   {state{routed: apps, cfg: config{RouteMode: "proxy"}}, -1, true, web, "unknown"},
 		"unknown, picks but no route": {state{routed: apps}, -1, true, web, ""},
-		"unknown, all routed":         {state{routed: apps, proxy: directDial, cfg: config{RouteAll: true}}, -1, false, web, ""},
+		"unknown, all routed":         {state{routed: apps, cfg: config{RouteMode: "proxy", RouteAll: true}}, -1, false, web, ""},
 		"IP rule":                     {state{blockIPs: ips}, 8, false, web, "rule"},
 		"IP rule spares DNS":          {state{blockIPs: ips}, 8, true, port53, ""},
 		"DoT":                         {state{cfg: config{BlockBypass: true}}, 8, false, netip.MustParseAddrPort("192.0.2.1:853"), "dot"},
 		"DoH":                         {state{cfg: config{BlockBypass: true}}, 8, false, netip.MustParseAddrPort("8.8.8.8:443"), "doh"},
 		"QUIC":                        {state{cfg: config{BlockQUIC: true}}, 8, true, web, "quic"},
-		"QUIC of a proxied app":       {state{routed: apps, proxy: directDial}, 7, true, web, "quic"},
-		"QUIC of an app not proxied":  {state{routed: apps, proxy: directDial}, 8, true, web, ""},
-		"proxied TCP":                 {state{routed: apps, proxy: directDial}, 7, false, web, ""},
+		"QUIC of a proxied app":       {state{routed: apps, cfg: config{RouteMode: "proxy"}}, 7, true, web, "quic"},
+		"QUIC of an app not proxied":  {state{routed: apps, cfg: config{RouteMode: "proxy"}}, 8, true, web, ""},
+		"proxied TCP":                 {state{routed: apps, cfg: config{RouteMode: "proxy"}}, 7, false, web, ""},
 		"DoH, other variants":         {state{cfg: config{BlockBypass: true}}, 8, false, netip.MustParseAddrPort("9.9.9.10:443"), "doh"},
 		"TCP is not QUIC":             {state{cfg: config{BlockQUIC: true}}, 8, false, web, ""},
 	} {
@@ -115,13 +115,14 @@ func TestBrokenPartsFailClosed(t *testing.T) {
 		problem string
 		refused netip.AddrPort
 	}{
-		"proxy without address": {map[string]any{"proxyOn": true}, "Proxy: ", web},
-		"proxy without scheme":  {map[string]any{"proxyOn": true, "proxyUrl": "10.0.0.5:1080"}, "Proxy: ", web},
-		"proxy without port":    {map[string]any{"proxyOn": true, "proxyUrl": "socks5://10.0.0.5"}, "Proxy: ", web},
-		"Tailscale can't start": {map[string]any{"tsDir": "/dev/null/x"}, "Tailscale: ", tailnet},
-		"exit node, no start":   {map[string]any{"tsDir": "/dev/null/x", "tsExit": true}, "Tailscale: ", web},
-		"DNS typo":              {map[string]any{"dnsUpstream": "htps://dns.example"}, "DNS: ", netip.AddrPort{}},
-		"DNS IP typo":           {map[string]any{"dnsBootstrap": []string{"1.1.1"}}, "DNS: ", netip.AddrPort{}},
+		"proxy without address":    {map[string]any{"routeMode": "proxy"}, "Proxy: ", web},
+		"proxy without scheme":     {map[string]any{"routeMode": "proxy", "proxyUrl": "10.0.0.5:1080"}, "Proxy: ", web},
+		"proxy without port":       {map[string]any{"routeMode": "proxy", "proxyUrl": "socks5://10.0.0.5"}, "Proxy: ", web},
+		"Tailscale can't start":    {map[string]any{"tsDir": "/dev/null/x"}, "Tailscale: ", tailnet},
+		"exit node, no start":      {map[string]any{"tsDir": "/dev/null/x", "routeMode": "exit"}, "Tailscale: ", web},
+		"exit node, Tailscale off": {map[string]any{"routeMode": "exit"}, "Tailscale: ", web},
+		"DNS typo":                 {map[string]any{"dnsUpstream": "htps://dns.example"}, "DNS: ", netip.AddrPort{}},
+		"DNS IP typo":              {map[string]any{"dnsBootstrap": []string{"1.1.1"}}, "DNS: ", netip.AddrPort{}},
 	} {
 		cfg := map[string]any{"dnsUpstream": "https://dns.example/dns-query", "dnsBootstrap": []string{"192.0.2.53"}, "blockedUids": []int{7}, "routeAll": true}
 		maps.Copy(cfg, tc.over)
@@ -148,6 +149,12 @@ func TestBrokenPartsFailClosed(t *testing.T) {
 	}
 }
 
+func TestUnknownRouteMode(t *testing.T) {
+	if _, err := newState(`{"routeMode":"tor"}`); err == nil {
+		t.Error("an unknown route mode must be rejected, not go direct")
+	}
+}
+
 // Swapping settings while flows are dialing must neither panic nor let routed flows out directly.
 func TestReconfigureUnderTraffic(t *testing.T) {
 	defer wgFor(false, "")
@@ -157,7 +164,7 @@ func TestReconfigureUnderTraffic(t *testing.T) {
 	}
 	var live atomic.Pointer[state]
 	apply := func(wg string) {
-		js, _ := json.Marshal(map[string]any{"dnsUpstream": "https://dns.example/dns-query", "dnsBootstrap": []string{"192.0.2.53"}, "routeAll": true, "wgOn": true, "wgConf": wg})
+		js, _ := json.Marshal(map[string]any{"dnsUpstream": "https://dns.example/dns-query", "dnsBootstrap": []string{"192.0.2.53"}, "routeAll": true, "routeMode": "wg", "wgConf": wg})
 		s, err := newState(string(js))
 		if err != nil {
 			t.Fatal(err)
@@ -178,12 +185,12 @@ func TestReconfigureUnderTraffic(t *testing.T) {
 					return
 				default:
 				}
-				wg := viaWG(live.Load(), 1, dst)
-				if wg == nil {
+				s := live.Load()
+				if s.route(1, dst) != "wireguard" {
 					t.Error("routed flow would go direct")
 					return
 				}
-				if c, err := wg.listenUDP(false); err == nil {
+				if c, err := s.wg.listenUDP(false); err == nil {
 					c.WriteTo(make([]byte, 1200), net.UDPAddrFromAddrPort(dst))
 					c.Close()
 				}

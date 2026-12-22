@@ -432,17 +432,17 @@ func serveDNSUDP(c *udpFlow, uid int) {
 
 // forwardUDP logs with the first datagram, since an unconnected socket finds a missing route only then.
 func forwardUDP(s *state, c *udpFlow, uid int, src, dst netip.AddrPort) {
-	// shortcut: with a proxy, UDP other than QUIC goes direct (no SOCKS5 UDP ASSOCIATE); WireGuard does carry UDP.
-	if ts, rt := viaTS(s, uid, dst); ts != nil {
-		forwardTailscaleUDP(ts, rt, c, uid, dst)
+	rt, key := s.route(uid, dst), natKey{src: src}
+	switch rt {
+	case "tailscale", "exit node":
+		forwardTailscaleUDP(s.ts, rt, c, uid, dst)
 		return
+	case "wireguard":
+		key.wg = s.wg
+	case "proxy":
+		rt = "direct" // shortcut: with a proxy, UDP other than QUIC goes direct, add SOCKS5 UDP ASSOCIATE if asked.
 	}
-	rt := "direct"
-	wg := viaWG(s, uid, dst)
-	if wg != nil {
-		rt = "wireguard"
-	}
-	n, err := joinNAT(natKey{src, wg}, dst, c)
+	n, err := joinNAT(key, dst, c)
 	if err != nil {
 		logFlow(uid, "udp", dst, "allow", rt, err)
 		return

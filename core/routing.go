@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -26,13 +27,12 @@ type config struct {
 	TLSFrag      bool     `json:"tlsFrag"`
 	HostTricks   bool     `json:"hostTricks"`
 	BlockQUIC    bool     `json:"blockQuic"`
-	FakeQUIC     bool     `json:"fakeQuic"` // a low-TTL decoy before a QUIC flow's first packet
-	FakeTTL      int      `json:"fakeTtl"`  // for fake QUIC and the fake method; the app sends it (default 8, byedpi's)
-	ProxyOn      bool     `json:"proxyOn"`  // route mode "proxy"
-	ProxyURL     string   `json:"proxyUrl"` // socks5://[user:pass@]host:port or http://host:port
-	WGOn         bool     `json:"wgOn"`     // route mode "WireGuard"; takes precedence over ProxyURL
-	WGConf       string   `json:"wgConf"`   // wg-quick config text; empty with WGOn fails closed
-	RouteAll     bool     `json:"routeAll"` // every app goes via WireGuard/proxy/exit node; else only RouteUIDs
+	FakeQUIC     bool     `json:"fakeQuic"`  // a low-TTL decoy before a QUIC flow's first packet
+	FakeTTL      int      `json:"fakeTtl"`   // for fake QUIC and the fake method; the app sends it (default 8, byedpi's)
+	RouteMode    string   `json:"routeMode"` // where the routed apps' traffic goes: off, proxy, wg or exit (a Tailscale exit node)
+	ProxyURL     string   `json:"proxyUrl"`  // socks5://[user:pass@]host:port or http://host:port
+	WGConf       string   `json:"wgConf"`    // wg-quick config text; empty in mode wg fails closed
+	RouteAll     bool     `json:"routeAll"`  // every app goes via WireGuard/proxy/exit node; else only RouteUIDs
 	RouteUIDs    []int    `json:"routeUids"`
 	AllowDomains []string `json:"allowDomains"` // user rules, subdomains included
 	BlockRules   []string `json:"blockRules"`   // user rules: domains, single IPs or CIDR ranges
@@ -40,8 +40,7 @@ type config struct {
 	TSDir        string   `json:"tsDir"`        // Tailscale state dir; empty = off. Tailnet IPs go here before WireGuard or proxy.
 	TSHostname   string   `json:"tsHostname"`   // the device's name, as Tailscale's own app uses
 	TSControlURL string   `json:"tsControlUrl"` // empty = Tailscale's own servers
-	TSExit       bool     `json:"tsExit"`       // route mode "exit node": the routed apps' internet goes through Tailscale
-	TSExitNode   string   `json:"tsExitNode"`   // its Tailscale IP; empty with TSExit fails closed
+	TSExitNode   string   `json:"tsExitNode"`   // the exit node's Tailscale IP; empty in mode exit fails closed
 	TSAuthKey    string   `json:"tsAuthKey"`
 	TSDNS        bool     `json:"tsDns"` // ask the tailnet first, DNSUpstream for what it can't answer
 }
@@ -86,13 +85,12 @@ func domains(xs []string) domainSet {
 
 func (s *state) needsUID(port uint16) bool {
 	// DNS connections can outlive a change to the logging setting.
-	return port == 53 || s.cfg.Log || len(s.blocked) != 0 ||
-		(!s.cfg.RouteAll && len(s.routed) != 0)
+	return port == 53 || s.cfg.Log || s.needsOwner()
 }
 
 // needsOwner says an unknown owner matters: it could be a blocked app, or one picked for the route.
 func (s *state) needsOwner() bool {
-	routing := s.wg != nil || s.proxy != nil || s.cfg.TSExit
+	routing := s.cfg.RouteMode != "" && s.cfg.RouteMode != "off"
 	return len(s.blocked) != 0 || routing && !s.cfg.RouteAll && len(s.routed) != 0
 }
 
@@ -106,7 +104,7 @@ func (s *state) blockReason(uid int, udp bool, dst netip.AddrPort) string {
 		return "dot"
 	case s.cfg.BlockBypass && p == 443 && bypassIPs[dst.Addr()]:
 		return "doh"
-	case udp && p == 443 && (s.cfg.BlockQUIC || viaProxy(s, uid, dst)): // proxies carry only TCP; browsers fall back to it
+	case udp && p == 443 && (s.cfg.BlockQUIC || s.route(uid, dst) == "proxy"): // proxies carry only TCP; browsers fall back to it
 		return "quic"
 	case p != 53 && uid < 0 && s.needsOwner(): // an app that sends and closes at once is gone before the lookup
 		return "unknown"
@@ -114,51 +112,42 @@ func (s *state) blockReason(uid int, udp bool, dst netip.AddrPort) string {
 	return ""
 }
 
-func routed(s *state, uid int) bool { return s.cfg.RouteAll || s.routed[uid] }
-
-// viaWG returns the tunnel if this flow should use it: app selected and dst inside the peer's AllowedIPs.
-// A tunnel that can't run takes them all, to refuse them.
-func viaWG(s *state, uid int, dst netip.AddrPort) *wgTunnel {
-	if s.wg != nil && routed(s, uid) && (s.wg.err != nil || s.wg.routes(dst.Addr())) {
-		return s.wg
+// route names the path a flow takes: tailscale (the tailnet, for every app), exit node, wireguard, proxy or direct.
+// newState sets up the part the mode needs, or one that refuses every flow, so a broken route never goes direct.
+func (s *state) route(uid int, dst netip.AddrPort) string {
+	if s.ts != nil && inTailnet(dst.Addr()) {
+		return "tailscale"
 	}
-	return nil
+	if !s.cfg.RouteAll && !s.routed[uid] {
+		return "direct"
+	}
+	switch s.cfg.RouteMode {
+	case "exit":
+		return "exit node"
+	case "proxy":
+		return "proxy"
+	case "wg":
+		if s.wg.err != nil || s.wg.routes(dst.Addr()) { // else outside the peers' AllowedIPs
+			return "wireguard"
+		}
+	}
+	return "direct"
 }
 
-// viaTS returns the Tailscale node and the route's name if this flow goes through it: the
-// tailnet for every app, or the routed apps' internet when an exit node is the route.
-func viaTS(s *state, uid int, dst netip.AddrPort) (*tsNode, string) {
-	switch {
-	case s.ts == nil:
-	case inTailnet(dst.Addr()):
-		return s.ts, "tailscale"
-	case s.cfg.TSExit && routed(s, uid):
-		return s.ts, "exit node"
+// upstreamDial opens the app's TCP flow and names the route it took.
+func upstreamDial(s *state, uid int, dst netip.AddrPort) (c net.Conn, rt string, err error) {
+	rt = s.route(uid, dst)
+	switch rt {
+	case "tailscale", "exit node":
+		c, err = s.ts.dial("tcp", dst)
+	case "wireguard":
+		c, err = s.wg.dial(dst)
+	case "proxy":
+		c, err = s.proxy(dst.String())
+	default:
+		c, err = directDial(dst.String())
 	}
-	return nil, ""
-}
-
-func viaProxy(s *state, uid int, dst netip.AddrPort) bool {
-	ts, _ := viaTS(s, uid, dst)
-	return s.proxy != nil && ts == nil && routed(s, uid)
-}
-
-// upstreamDial opens the app's TCP flow and names the path it took: tailscale, exit node, wireguard, proxy or direct.
-func upstreamDial(s *state, uid int, dst netip.AddrPort) (net.Conn, string, error) {
-	if ts, rt := viaTS(s, uid, dst); ts != nil {
-		c, err := ts.dial("tcp", dst)
-		return c, rt, err
-	}
-	if wg := viaWG(s, uid, dst); wg != nil {
-		c, err := wg.dial(dst)
-		return c, "wireguard", err
-	}
-	if viaProxy(s, uid, dst) {
-		c, err := s.proxy(dst.String())
-		return c, "proxy", err
-	}
-	c, err := directDial(dst.String())
-	return c, "direct", err
+	return c, rt, err
 }
 
 // dnsDecision returns why a name is blocked, or "" to resolve it.
@@ -231,11 +220,14 @@ func openDNS(addr string, bootstrap []string) (upstream.Upstream, error) {
 
 func openTS(c config) (*tsNode, error) {
 	ts, err := tsFor(c.TSDir, c.TSHostname, c.TSControlURL, c.TSAuthKey)
+	if err == nil && ts == nil && c.RouteMode == "exit" {
+		err = errors.New("the exit node needs Tailscale turned on")
+	}
 	if err != nil || ts == nil {
 		return nil, err
 	}
 	var exit netip.Addr // zero = no exit node
-	if c.TSExitNode != "" {
+	if c.RouteMode == "exit" && c.TSExitNode != "" {
 		if exit, err = netip.ParseAddr(c.TSExitNode); err != nil {
 			return nil, fmt.Errorf("exit node %q: %w", c.TSExitNode, err)
 		}
@@ -243,7 +235,7 @@ func openTS(c config) (*tsNode, error) {
 	return ts, ts.useExit(exit)
 }
 
-// newState applies the settings. Only malformed JSON fails: a part that can't run is listed in
+// newState applies the settings. Only malformed JSON or an unknown route mode fails: a part that can't run is listed in
 // problems and refuses its own traffic, so one bad setting never costs the user the whole firewall
 // and nothing can fail halfway, after a tunnel was already replaced.
 func newState(js string) (*state, error) {
@@ -252,6 +244,11 @@ func newState(js string) (*state, error) {
 	dec.DisallowUnknownFields() // a key the app and engine disagree on is a bug, not a no-op
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
+	}
+	switch c.RouteMode {
+	case "", "off", "proxy", "wg", "exit":
+	default: // going direct instead would leak
+		return nil, fmt.Errorf("config: unknown route mode %q", c.RouteMode)
 	}
 	if c.FakeTTL < 1 || c.FakeTTL > 255 {
 		c.FakeTTL = 8 // byedpi's default, as the app's
@@ -270,14 +267,14 @@ func newState(js string) (*state, error) {
 		problem("DNS", err)
 		s.up = badDNS{err}
 	}
-	if c.ProxyOn {
+	if c.RouteMode == "proxy" {
 		if s.proxy, err = newDialer(c.ProxyURL); err != nil {
 			perr := err // err is reused below
 			problem("Proxy", perr)
 			s.proxy = func(string) (net.Conn, error) { return nil, perr }
 		}
 	}
-	if s.wg = wgFor(c.WGOn, c.WGConf); s.wg != nil && s.wg.err != nil {
+	if s.wg = wgFor(c.RouteMode == "wg", c.WGConf); s.wg != nil && s.wg.err != nil {
 		problem("WireGuard", s.wg.err)
 	}
 	if s.ts, err = openTS(c); err != nil {
