@@ -261,7 +261,6 @@ func wgFor(on bool, src string) *wgTunnel {
 	if on {
 		t, err := openWG(src)
 		if err != nil {
-			logf("wireguard: %v", err)
 			t = &wgTunnel{err: err}
 		}
 		t.src = src
@@ -351,16 +350,6 @@ func connectLater(dev *device.Device, p *wgPeer, resolve func(string) (netip.Add
 		case <-time.After(wait):
 		}
 	}
-}
-
-// WgError says why the selected WireGuard config can't run, or "".
-func WgError() string {
-	wgMu.Lock()
-	defer wgMu.Unlock()
-	if wgCur == nil || wgCur.err == nil {
-		return ""
-	}
-	return wgCur.err.Error()
 }
 
 // WgHandshakeAge is seconds since the newest peer handshake: -1 = none yet, -2 = WireGuard off.

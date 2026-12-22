@@ -37,6 +37,7 @@ var (
 type tsNode struct {
 	key string
 	srv *tsnet.Server
+	err error // why Tailscale can't run; the node then refuses its flows
 	// The exit node last applied, valid once exitSet; only newState touches these, under the engine's mu.
 	exit    netip.Addr
 	exitSet bool
@@ -61,7 +62,7 @@ func tsFor(dir, hostname, controlURL, authKey string) (*tsNode, error) {
 		return t, nil
 	}
 	// shortcut: the old node closes before the new one starts (they'd share a state dir), so a failed
-	// start leaves Tailscale off until the next change or restart; Start rarely fails, as login is async.
+	// start leaves tailnet traffic refused until the next change or restart; Start rarely fails, as login is async.
 	if t := tsCur.Swap(nil); t != nil {
 		t.srv.Close()
 	}
@@ -91,6 +92,9 @@ func tsFor(dir, hostname, controlURL, authKey string) (*tsNode, error) {
 // dial connects through the tailnet. tsnet would quietly dial anything it has no route for
 // straight out, so refuse those: an exit node that's offline, gone or unpicked fails closed.
 func (t *tsNode) dial(network string, dst netip.AddrPort) (net.Conn, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	d := t.srv.Sys().Dialer.Get()

@@ -430,16 +430,16 @@ func TestWireGuardBrokenConfig(t *testing.T) {
 		if viaWG(s, 8, web) != nil {
 			t.Errorf("%q: an app that isn't routed must go direct", conf)
 		}
-		if WgError() == "" || WgHandshakeAge() != -2 {
-			t.Errorf("%q: error %q, age %d", conf, WgError(), WgHandshakeAge())
+		if len(s.problems) != 1 || WgHandshakeAge() != -2 {
+			t.Errorf("%q: problems %q, age %d", conf, s.problems, WgHandshakeAge())
 		}
 	}
 	// Switching between names that don't resolve must still follow the selection.
 	priv, pub := keypair(t)
 	for _, host := range []string{"a.invalid", "b.invalid"} {
 		conf := fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.0.0.2\n[Peer]\nPublicKey=%s\nEndpoint=%s:1\nAllowedIPs=0.0.0.0/0\n", b64(priv), b64(pub), host)
-		if s := load(conf); s.wg.peers[0].host != host || WgError() != "" {
-			t.Errorf("selected %s, engine runs %+v, error %q", host, s.wg.peers[0], WgError())
+		if s := load(conf); s.wg.peers[0].host != host || len(s.problems) != 0 {
+			t.Errorf("selected %s, engine runs %+v, problems %q", host, s.wg.peers[0], s.problems)
 		}
 	}
 }

@@ -22,11 +22,14 @@ func directDial(addr string) (net.Conn, error) { return netDialer.Dial("tcp", ad
 
 func newDialer(raw string) (dialFunc, error) {
 	if raw == "" {
-		return directDial, nil
+		return nil, errors.New("no address set")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, errors.New("proxy: not a valid URL") // err would quote the password
+		return nil, errors.New("not a valid address, want socks5://host:port") // err would quote the password
+	}
+	if u.Port() == "" {
+		return nil, errors.New("address needs a port, like socks5://host:port")
 	}
 	switch u.Scheme {
 	case "socks5", "socks5h":
@@ -62,7 +65,7 @@ func newDialer(raw string) (dialFunc, error) {
 	case "http":
 		return func(a string) (net.Conn, error) { return httpConnect(u, a) }, nil
 	}
-	return nil, fmt.Errorf("proxy: unsupported scheme %q", u.Scheme)
+	return nil, fmt.Errorf("unsupported type %q, want socks5 or http", u.Scheme)
 }
 
 func httpConnect(u *url.URL, addr string) (net.Conn, error) {

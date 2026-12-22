@@ -240,6 +240,7 @@ class Settings private constructor(ctx: Context) {
         put("blockQuic", blockQuic)
         put("fakeQuic", fakeQuic)
         put("fakeTtl", fakeTtl)
+        put("proxyOn", routeMode == "proxy")
         put("proxyUrl", if (routeMode == "proxy") proxyUrl else "")
         put("wgOn", routeMode == "wg")
         put("wgConf", if (routeMode == "wg") activeWg()?.conf.orEmpty() else "")
@@ -291,5 +292,5 @@ class Settings private constructor(ctx: Context) {
 /** [input] as an IP or CIDR rule in core's canonical form, or null. */
 fun ipRule(input: String) = snf.core.Core.ipRule(input.trim()).ifEmpty { null }
 
-/** [input] as a domain rule, or null (IPs included). */
-fun domainRule(input: String) = input.trim().lowercase().trimEnd('.').takeIf { '.' in it && '/' !in it && ipRule(it) == null }
+/** [input] as a domain rule in core's canonical form, or null (IPs included). */
+fun domainRule(input: String) = snf.core.Core.domainRule(input.trim()).ifEmpty { null }

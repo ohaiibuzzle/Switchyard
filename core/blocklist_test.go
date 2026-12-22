@@ -11,8 +11,8 @@ func TestSplitRules(t *testing.T) {
 	if len(ps) != 6 {
 		t.Fatalf("parsed %d IP rules, want 6: %v", len(ps), ps)
 	}
-	if len(ds) != 2 || !ds.has("www.example.com") { // "1.2.3.4/33" lands here too, where no name can match it
-		t.Errorf("domains = %v, want example.com and 1.2.3.4/33", ds)
+	if len(ds) != 1 || !ds.has("www.example.com") {
+		t.Errorf("domains = %v, want only example.com", ds)
 	}
 	for ip, want := range map[string]bool{
 		"1.1.1.1": true, "1.1.1.2": false, "10.200.3.4": true, "11.0.0.1": false,
@@ -49,6 +49,18 @@ func TestParseListLines(t *testing.T) {
 	} {
 		if s.has(name) != want {
 			t.Errorf("has(%s) = %v, want %v", name, !want, want)
+		}
+	}
+}
+
+func TestDomainRule(t *testing.T) {
+	for in, want := range map[string]string{
+		"Example.COM.": "example.com", "*.example.com": "example.com", ".example.com": "example.com",
+		"münchen.de": "xn--mnchen-3ya.de", "MÜNCHEN.de": "xn--mnchen-3ya.de", "_dns.resolver.arpa": "_dns.resolver.arpa",
+		"example.com:443": "", "https://example.com/x": "", "exa mple.com": "", "ads.*.com": "", "com": "", "1.2.3.4": "", "::1": "", "": "",
+	} {
+		if got := DomainRule(in); got != want {
+			t.Errorf("DomainRule(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

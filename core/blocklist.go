@@ -5,8 +5,11 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 // shortcut: plain map costs ~100B/domain (~30MB for 300k), switch to a succinct trie if memory bites.
@@ -129,6 +132,21 @@ func IPRule(x string) string {
 		return p.Addr().String()
 	}
 	return p.String()
+}
+
+// Maps like browsers do (case, width, international names to punycode), but allows underscores.
+var idn = idna.New(idna.MapForLookup(), idna.StrictDomainName(false))
+
+var ruleName = regexp.MustCompile(`^[a-z0-9_-]+(\.[a-z0-9_-]+)+$`)
+
+// DomainRule returns x as a canonical domain rule, or "" if it isn't one. Rules cover subdomains, so
+// "*.example.com" is "example.com". Like IPRule, the app stores rules through it.
+func DomainRule(x string) string {
+	x, err := idn.ToASCII(normName(strings.TrimPrefix(strings.TrimPrefix(x, "*"), ".")))
+	if _, isIP := parsePrefix(x); err != nil || isIP || !ruleName.MatchString(x) {
+		return ""
+	}
+	return x
 }
 
 // has reports whether any rule covers a.

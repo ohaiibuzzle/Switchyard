@@ -372,7 +372,7 @@ func serveDNSUDP(c *udpFlow, uid int) {
 }
 
 func forwardUDP(s *state, c *udpFlow, uid int, dst netip.AddrPort) {
-	// shortcut: with a proxy UDP still goes direct (no SOCKS5 UDP ASSOCIATE); WireGuard does carry UDP.
+	// shortcut: with a proxy, UDP other than QUIC goes direct (no SOCKS5 UDP ASSOCIATE); WireGuard does carry UDP.
 	var out net.Conn
 	var err error
 	rt := "direct"

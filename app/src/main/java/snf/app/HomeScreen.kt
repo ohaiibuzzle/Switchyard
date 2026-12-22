@@ -57,7 +57,9 @@ fun HomeScreen(s: Settings, open: (Page) -> Unit, goTo: (Tab) -> Unit) {
     }
     val details = @Composable {
         if (err != null) Notice(Icons.Rounded.ErrorOutline, "Couldn't start the filter", err)
-        FilterVpnService.wgError?.let { Notice(Icons.Rounded.ErrorOutline, "WireGuard isn't working", "Traffic routed through it is blocked: $it") }
+        FilterVpnService.problems.forEach { (what, why) ->
+            Notice(Icons.Rounded.ErrorOutline, "$what isn't working", (if (what == "DNS") "Lookups fail: " else "Traffic routed through it is blocked: ") + why)
+        }
         if (!batteryExempt) Notice(
             Icons.Rounded.BatteryAlert, "Let Switchyard run in the background",
             "Battery optimization can stop the filter. Tap to allow.",

@@ -1,10 +1,19 @@
 package core
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
 	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ameshkov/dnsstamps"
+	"github.com/miekg/dns"
 )
 
 func TestEncryptedUpstream(t *testing.T) {
@@ -46,7 +55,7 @@ func TestNeedsUID(t *testing.T) {
 		{"logging", state{cfg: config{Log: true}}, 443, true},
 		{"blocked apps", state{blocked: apps}, 443, true},
 		{"selected apps without backend", state{routed: apps}, 443, true},
-		{"selective proxy", state{routed: apps, cfg: config{ProxyURL: "socks5://localhost"}}, 443, true},
+		{"selective proxy", state{routed: apps, proxy: directDial}, 443, true},
 		{"selective WireGuard", state{routed: apps, wg: &wgTunnel{}}, 443, true},
 		{"selective exit node", state{routed: apps, ts: &tsNode{}, cfg: config{TSExit: true}}, 443, true},
 		{"all apps", state{routed: apps, cfg: config{RouteAll: true}}, 443, false},
@@ -61,7 +70,7 @@ func TestNeedsUID(t *testing.T) {
 
 func TestBlockReason(t *testing.T) {
 	apps := set([]int{7})
-	web, dns := netip.MustParseAddrPort("192.0.2.1:443"), netip.MustParseAddrPort("192.0.2.1:53")
+	web, port53 := netip.MustParseAddrPort("192.0.2.1:443"), netip.MustParseAddrPort("192.0.2.1:53")
 	_, ips := splitRules([]string{"192.0.2.0/24"})
 	for name, tc := range map[string]struct {
 		s    state
@@ -71,23 +80,119 @@ func TestBlockReason(t *testing.T) {
 		want string
 	}{
 		"blocked app":                 {state{blocked: apps}, 7, false, web, "app"},
-		"blocked app's DNS":           {state{blocked: apps}, 7, true, dns, "app"},
+		"blocked app's DNS":           {state{blocked: apps}, 7, true, port53, "app"},
 		"other app":                   {state{blocked: apps}, 8, false, web, ""},
 		"unknown while blocking":      {state{blocked: apps}, -1, true, web, "unknown"},
-		"unknown DNS":                 {state{blocked: apps}, -1, true, dns, ""},
+		"unknown DNS":                 {state{blocked: apps}, -1, true, port53, ""},
 		"unknown, nothing per app":    {state{}, -1, true, web, ""},
-		"unknown, picked for proxy":   {state{routed: apps, cfg: config{ProxyURL: "x"}}, -1, true, web, "unknown"},
+		"unknown, picked for proxy":   {state{routed: apps, proxy: directDial}, -1, true, web, "unknown"},
 		"unknown, picks but no route": {state{routed: apps}, -1, true, web, ""},
-		"unknown, all routed":         {state{routed: apps, cfg: config{ProxyURL: "x", RouteAll: true}}, -1, true, web, ""},
+		"unknown, all routed":         {state{routed: apps, proxy: directDial, cfg: config{RouteAll: true}}, -1, false, web, ""},
 		"IP rule":                     {state{blockIPs: ips}, 8, false, web, "rule"},
-		"IP rule spares DNS":          {state{blockIPs: ips}, 8, true, dns, ""},
+		"IP rule spares DNS":          {state{blockIPs: ips}, 8, true, port53, ""},
 		"DoT":                         {state{cfg: config{BlockBypass: true}}, 8, false, netip.MustParseAddrPort("192.0.2.1:853"), "dot"},
 		"DoH":                         {state{cfg: config{BlockBypass: true}}, 8, false, netip.MustParseAddrPort("8.8.8.8:443"), "doh"},
 		"QUIC":                        {state{cfg: config{BlockQUIC: true}}, 8, true, web, "quic"},
+		"QUIC of a proxied app":       {state{routed: apps, proxy: directDial}, 7, true, web, "quic"},
+		"QUIC of an app not proxied":  {state{routed: apps, proxy: directDial}, 8, true, web, ""},
+		"proxied TCP":                 {state{routed: apps, proxy: directDial}, 7, false, web, ""},
+		"DoH, other variants":         {state{cfg: config{BlockBypass: true}}, 8, false, netip.MustParseAddrPort("9.9.9.10:443"), "doh"},
 		"TCP is not QUIC":             {state{cfg: config{BlockQUIC: true}}, 8, false, web, ""},
 	} {
 		if got := tc.s.blockReason(tc.uid, tc.udp, tc.dst); got != tc.want {
 			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
 	}
+}
+
+// One bad setting must be reported and refuse its own traffic, not reject the rest.
+func TestBrokenPartsFailClosed(t *testing.T) {
+	defer tsFor("", "", "", "")
+	web, tailnet := netip.MustParseAddrPort("192.0.2.1:443"), netip.MustParseAddrPort("100.64.0.9:80")
+	for name, tc := range map[string]struct {
+		over    map[string]any
+		problem string
+		refused netip.AddrPort
+	}{
+		"proxy without address": {map[string]any{"proxyOn": true}, "Proxy: ", web},
+		"proxy without scheme":  {map[string]any{"proxyOn": true, "proxyUrl": "10.0.0.5:1080"}, "Proxy: ", web},
+		"proxy without port":    {map[string]any{"proxyOn": true, "proxyUrl": "socks5://10.0.0.5"}, "Proxy: ", web},
+		"Tailscale can't start": {map[string]any{"tsDir": "/dev/null/x"}, "Tailscale: ", tailnet},
+		"exit node, no start":   {map[string]any{"tsDir": "/dev/null/x", "tsExit": true}, "Tailscale: ", web},
+		"DNS typo":              {map[string]any{"dnsUpstream": "htps://dns.example"}, "DNS: ", netip.AddrPort{}},
+		"DNS IP typo":           {map[string]any{"dnsBootstrap": []string{"1.1.1"}}, "DNS: ", netip.AddrPort{}},
+	} {
+		cfg := map[string]any{"dnsUpstream": "https://dns.example/dns-query", "dnsBootstrap": []string{"192.0.2.53"}, "blockedUids": []int{7}, "routeAll": true}
+		maps.Copy(cfg, tc.over)
+		js, _ := json.Marshal(cfg)
+		s, err := newState(string(js))
+		if err != nil {
+			t.Errorf("%s: whole config rejected: %v", name, err)
+			continue
+		}
+		if len(s.problems) != 1 || !strings.HasPrefix(s.problems[0], tc.problem) {
+			t.Errorf("%s: problems %q", name, s.problems)
+		}
+		if s.blockReason(7, false, web) != "app" {
+			t.Errorf("%s: app blocking lost", name)
+		}
+		if tc.refused.IsValid() {
+			if _, rt, err := upstreamDial(s, 1, tc.refused); err == nil || rt == "direct" {
+				t.Errorf("%s: went %s, err %v", name, rt, err)
+			}
+		} else if _, err := s.up.Exchange(context.Background(), new(dns.Msg).SetQuestion("a.example.", dns.TypeA)); err == nil {
+			t.Errorf("%s: lookup must fail", name)
+		}
+		s.up.Close()
+	}
+}
+
+// Swapping settings while flows are dialing must neither panic nor let routed flows out directly.
+func TestReconfigureUnderTraffic(t *testing.T) {
+	defer wgFor(false, "")
+	priv, pub := keypair(t)
+	conf := func(port int) string {
+		return fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.0.0.2\n[Peer]\nPublicKey=%s\nEndpoint=127.0.0.1:%d\nAllowedIPs=0.0.0.0/0\n", b64(priv), b64(pub), port)
+	}
+	var live atomic.Pointer[state]
+	apply := func(wg string) {
+		js, _ := json.Marshal(map[string]any{"dnsUpstream": "https://dns.example/dns-query", "dnsBootstrap": []string{"192.0.2.53"}, "routeAll": true, "wgOn": true, "wgConf": wg})
+		s, err := newState(string(js))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if old := live.Swap(s); old != nil {
+			old.up.Close()
+		}
+	}
+	apply(conf(9))
+	stop := make(chan struct{})
+	var wait sync.WaitGroup
+	for range 8 {
+		wait.Go(func() {
+			dst := netip.MustParseAddrPort("192.0.2.1:9999")
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				wg := viaWG(live.Load(), 1, dst)
+				if wg == nil {
+					t.Error("routed flow would go direct")
+					return
+				}
+				if c, err := wg.dial("udp", dst); err == nil {
+					c.Write(make([]byte, 1200))
+					c.Close()
+				}
+			}
+		})
+	}
+	for i := range 60 {
+		apply([]string{conf(9), "broken", conf(10), ""}[i%4])
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(stop)
+	wait.Wait()
 }

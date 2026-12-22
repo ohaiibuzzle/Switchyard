@@ -27,8 +27,8 @@ func TestFailedStartClosesFD(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cb.Store(cb.Load())
-	if Start(fd, 1500, "{}", nil) == nil {
-		t.Fatal("accepted missing upstream")
+	if Start(fd, 1500, "{", nil) == nil {
+		t.Fatal("accepted malformed config")
 	}
 	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != unix.EBADF {
 		t.Fatalf("fd still open: %v", err)

@@ -407,7 +407,7 @@ fun RouteGroup(s: Settings) {
     Group {
         listOf(
             Triple("off", "Directly", null),
-            Triple("proxy", "Through a proxy", "TCP only"),
+            Triple("proxy", "Through a proxy", "TCP only. QUIC is blocked, other UDP goes direct"),
             Triple("wg", "Through WireGuard", null),
             Triple("exit", "Through a Tailscale exit node", if (s.tsOn) null else "Turn on Tailscale first"),
         ).forEach { (key, title, sub) ->
