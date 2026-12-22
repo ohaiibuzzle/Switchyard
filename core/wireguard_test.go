@@ -228,7 +228,7 @@ func loopback(t *testing.T, iface string) {
 		t.Fatalf("tcp echo: %q %v", got, err)
 	}
 
-	uc, err := tun.tnet.DialUDPAddrPort(netip.AddrPort{}, dst)
+	uc, err := tun.tnet.dialUDP(dst)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,12 +307,38 @@ func TestWireGuardLateEndpoint(t *testing.T) {
 	defer tun.dev.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := tun.tnet.DialContextTCPAddrPort(ctx, netip.MustParseAddrPort("10.9.0.1:7"))
+	conn, err := tun.tnet.dialTCP(ctx, netip.MustParseAddrPort("10.9.0.1:7"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	conn.Close()
-	if _, err := tun.tnet.DialUDPAddrPort(netip.AddrPort{}, netip.MustParseAddrPort("[2001:db8::1]:443")); err == nil {
+	if _, err := tun.tnet.dialUDP(netip.MustParseAddrPort("[2001:db8::1]:443")); err == nil {
 		t.Error("a v4-only tunnel must refuse v6")
+	}
+}
+
+// Closing a tunnel while flows are sending used to panic inside amneziawg-go's netstack.
+func TestWireGuardCloseUnderLoad(t *testing.T) {
+	priv, pub := keypair(t)
+	conf := fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.0.0.2\n[Peer]\nPublicKey=%s\nEndpoint=127.0.0.1:9\nAllowedIPs=0.0.0.0/0\n", b64(priv), b64(pub))
+	for range 100 {
+		c, err := parseWG(conf, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tun, err := startWG(c, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 8 {
+			go func() {
+				u, err := tun.tnet.dialUDP(netip.MustParseAddrPort("192.0.2.1:443"))
+				for b := make([]byte, 1200); err == nil; {
+					_, err = u.Write(b)
+				}
+			}()
+		}
+		time.Sleep(3 * time.Millisecond)
+		tun.dev.Close()
 	}
 }

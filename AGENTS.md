@@ -22,6 +22,7 @@ core/                 Go engine, bound to Java with gomobile -> app/libs/core.aa
   routing.go          config JSON -> immutable `state` (newState), per-flow routing, dnsDecision (rule precedence)
   events.go           in-memory activity log (last 2000), IP->domain memory
   wireguard.go        wg-quick parser -> UAPI (incl. AmneziaWG Jc/S/H/I keys), amneziawg-go on its own netstack, WgHandshakeAge
+  wgtun.go            that netstack; ours, because amneziawg-go's panics when a tunnel closes under load
   tailscale.go        tsnet node (tsFor), tailnet routing, Tailscale DNS with fallback, TsStatus/TsPeers/TsLogin/TsLogout
   blocklist.go        domainSet: list parsing + suffix lookup; prefixSet: your IP/CIDR rules (splitRules, IPRule)
   desync.go           SNI split, TLS record fragmentation, HTTP Host tricks (pure byte functions); sendPlan per TLS method, fake ClientHello

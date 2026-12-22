@@ -142,7 +142,7 @@ func upstreamDial(s *state, uid int, dst netip.AddrPort) (net.Conn, string, erro
 	if wg := viaWG(s, uid, dst); wg != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		c, err := wg.tnet.DialContextTCPAddrPort(ctx, dst)
+		c, err := wg.tnet.dialTCP(ctx, dst)
 		return c, "wireguard", err
 	}
 	if s.cfg.ProxyURL != "" && routed(s, uid) {

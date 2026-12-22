@@ -381,7 +381,7 @@ func forwardUDP(s *state, c *udpFlow, uid int, dst netip.AddrPort) {
 		out, err = ts.dial("udp", dst)
 	} else if wg := viaWG(s, uid, dst); wg != nil {
 		rt = "wireguard"
-		out, err = wg.tnet.DialUDPAddrPort(netip.AddrPort{}, dst)
+		out, err = wg.tnet.dialUDP(dst)
 	} else {
 		out, err = net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(dst))
 	}

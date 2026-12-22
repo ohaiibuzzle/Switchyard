@@ -16,7 +16,6 @@ import (
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
-	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 )
 
 type wgConfig struct {
@@ -190,7 +189,7 @@ type wgTunnel struct {
 	*wgConfig
 	src  string
 	dev  *device.Device
-	tnet *netstack.Net
+	tnet *wgTun
 }
 
 var (
@@ -246,13 +245,13 @@ func wgFor(src string) (*wgTunnel, error) {
 }
 
 func startWG(c *wgConfig, resolve func(string) (netip.Addr, error)) (*wgTunnel, error) {
-	tdev, tnet, err := netstack.CreateNetTUN(c.addrs, nil, c.mtu)
+	tnet, err := newWGTun(c.addrs, c.mtu)
 	if err != nil {
 		return nil, err
 	}
 	logger := &device.Logger{Verbosef: device.DiscardLogf, Errorf: func(f string, a ...any) { logf("wg: "+f, a...) }}
 	// Our app is excluded from the VPN, so the default bind's sockets go straight out.
-	dev := device.NewDevice(tdev, conn.NewDefaultBind(), logger)
+	dev := device.NewDevice(tnet, conn.NewDefaultBind(), logger)
 	if err := dev.IpcSet(c.uapi); err != nil {
 		dev.Close()
 		return nil, err
