@@ -13,6 +13,8 @@ import (
 // Without a cap, one app can fill our memory, and Android killing us turns the filter off.
 const maxLookups = 256 // DNS queries one app may have waiting
 
+// shortcut: with the log off, no app blocked and no apps picked for the route, owners aren't looked up (to save
+// battery), so all apps share one cap; always look up UDP owners if apps start losing quiet flows to a busy one.
 var maxUDPFlows = 4096 // UDP flows one app may have open, blocked ones included; past that the idlest goes
 
 // perApp counts something for each uid.

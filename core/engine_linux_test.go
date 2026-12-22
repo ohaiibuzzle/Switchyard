@@ -23,11 +23,17 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-// fakeOwner says uid 7 owns every flow.
-type fakeOwner struct{ lookups atomic.Int64 }
+// fakeOwner says uid 7 owns every flow, except those from source port other: they're uid 8's.
+type fakeOwner struct{ lookups, other atomic.Int64 }
 
-func (o *fakeOwner) UidFor(int, string, int, string, int) int { o.lookups.Add(1); return 7 }
-func (*fakeOwner) Log(string)                                 {}
+func (o *fakeOwner) UidFor(_ int, _ string, srcPort int, _ string, _ int) int {
+	o.lookups.Add(1)
+	if int64(srcPort) == o.other.Load() {
+		return 8
+	}
+	return 7
+}
+func (*fakeOwner) Log(string) {}
 
 func engineConfig(extra string) string {
 	return fmt.Sprintf(`{"dnsUpstream":"https://192.0.2.1/dns-query","dnsBootstrap":["192.0.2.1"]%s}`, extra)
@@ -325,13 +331,21 @@ func TestUDPMapping(t *testing.T) {
 	t.Errorf("%d outgoing sockets left after Stop", open)
 }
 
-// At the cap a new flow replaces the idlest one, so an app with many peers can still reach new ones.
+// At the cap a new flow replaces the app's idlest one, so an app with many peers can still reach new
+// ones, but never at another app's expense.
 func TestUDPFlowCap(t *testing.T) {
 	defer func(n int) { maxUDPFlows = n }(maxUDPFlows)
 	maxUDPFlows = 3
-	st, host, _ := phone(t, "")
+	st, host, o := phone(t, `,"log":true`) // logging looks up every owner
 	_, udpServer := listen(t, host)
 	app := appUDP(t, st)
+	other, otherServer := appUDP(t, st), udpServer()
+	o.other.Store(int64(other.LocalAddr().(*net.UDPAddr).Port))
+	other.WriteTo([]byte("x"), otherServer.LocalAddr()) // the idlest of all, but not app's
+	otherSeen := recv(otherServer)
+	if otherSeen == nil {
+		t.Fatal("datagram lost")
+	}
 	var servers []net.PacketConn
 	var seen net.Addr
 	send := func(s net.PacketConn) {
@@ -353,9 +367,13 @@ func TestUDPFlowCap(t *testing.T) {
 			t.Errorf("flow %d open = %v", i, got)
 		}
 	}
+	otherServer.WriteTo([]byte("x"), otherSeen)
+	if recv(other) == nil {
+		t.Error("one app's flows evicted another's")
+	}
 	flowsMu.Lock()
 	defer flowsMu.Unlock()
-	if len(flows) != 3 || len(udpCount) != 1 {
+	if len(flows) != 4 || udpCount[7] != 3 || udpCount[8] != 1 {
 		t.Errorf("%d flows, counts %v", len(flows), udpCount)
 	}
 }
