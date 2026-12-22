@@ -69,7 +69,7 @@ func TestUDPReceive(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.receive(func(b []byte) { got <- bytes.Clone(b) })
+		c.receive(time.Minute, func(b []byte) { got <- bytes.Clone(b) })
 	}()
 	for _, size := range []int{40, 60000, 0} {
 		want := bytes.Repeat([]byte{0xab}, size)
@@ -268,8 +268,6 @@ func TestForwardTCPEndsWithStack(t *testing.T) {
 
 // Replies alone must keep a UDP flow open, and silence must end it.
 func TestUDPIdleCountsReplies(t *testing.T) {
-	defer func(d time.Duration) { udpIdle = d }(udpIdle)
-	udpIdle = 300 * time.Millisecond
 	st := newLoopStack(t)
 	defer st.Destroy()
 	server, app := tcpip.FullAddress{Addr: loopIP, Port: 5300}, tcpip.FullAddress{Addr: loopIP, Port: 5301}
@@ -290,7 +288,7 @@ func TestUDPIdleCountsReplies(t *testing.T) {
 	c := &udpFlow{UDPConn: gonet.NewUDPConn(&wq, ep), ep: ep, wq: &wq}
 	defer c.Close()
 	done := make(chan struct{})
-	go func() { defer close(done); c.receive(nil) }()
+	go func() { defer close(done); c.receive(300*time.Millisecond, nil) }()
 	for range 9 {
 		time.Sleep(100 * time.Millisecond)
 		c.Write([]byte("reply"))

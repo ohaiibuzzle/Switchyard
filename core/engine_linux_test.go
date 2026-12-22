@@ -325,6 +325,41 @@ func TestUDPMapping(t *testing.T) {
 	t.Errorf("%d outgoing sockets left after Stop", open)
 }
 
+// At the cap a new flow replaces the idlest one, so an app with many peers can still reach new ones.
+func TestUDPFlowCap(t *testing.T) {
+	defer func(n int) { maxUDPFlows = n }(maxUDPFlows)
+	maxUDPFlows = 3
+	st, host, _ := phone(t, "")
+	_, udpServer := listen(t, host)
+	app := appUDP(t, st)
+	var servers []net.PacketConn
+	var seen net.Addr
+	send := func(s net.PacketConn) {
+		app.WriteTo([]byte("x"), s.LocalAddr())
+		if seen = recv(s); seen == nil {
+			t.Fatal("datagram lost")
+		}
+	}
+	for range 3 {
+		servers = append(servers, udpServer())
+		send(servers[len(servers)-1])
+	}
+	send(servers[0]) // now servers[1] is the idlest
+	servers = append(servers, udpServer())
+	send(servers[3])
+	for i, s := range servers {
+		s.WriteTo([]byte("x"), seen)
+		if got := recv(app) != nil; got != (i != 1) {
+			t.Errorf("flow %d open = %v", i, got)
+		}
+	}
+	flowsMu.Lock()
+	defer flowsMu.Unlock()
+	if len(flows) != 3 || len(udpCount) != 1 {
+		t.Errorf("%d flows, counts %v", len(flows), udpCount)
+	}
+}
+
 // stuckUpstream never answers until released.
 type stuckUpstream struct {
 	waiting atomic.Int64

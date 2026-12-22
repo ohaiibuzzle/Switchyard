@@ -278,18 +278,15 @@ func onUDP(r *udp.ForwarderRequest) bool {
 func handleUDP(s *state, c *udpFlow, src, dst netip.AddrPort) {
 	defer c.Close()
 	uid, why := verdict(s, unix.IPPROTO_UDP, src, dst)
-	if !udpFlows.add(uid, maxUDPFlows) {
-		return
-	}
-	defer udpFlows.done(uid)
-	f := &flow{proto: unix.IPPROTO_UDP, src: src, dst: dst, uid: uid, blocked: why != "", close: func() { c.Close() }}
+	c.touch()
+	f := &flow{proto: unix.IPPROTO_UDP, src: src, dst: dst, uid: uid, udp: c, blocked: why != "", close: func() { c.Close() }}
 	track(s, f)
 	defer untrack(f)
 	switch {
 	case why != "":
 		// Swallow the flow until it goes quiet, so retransmits hit this endpoint
 		// instead of the forwarder (one lookup and one log event per flow).
-		c.receive(nil)
+		c.receive(shortIdle, nil)
 	case dst.Port() == 53:
 		serveDNSUDP(c, uid)
 	default:
@@ -361,7 +358,11 @@ func serveDNSTCP(c net.Conn, uid int) {
 	}
 }
 
-var udpIdle = 60 * time.Second
+// How long a quiet UDP flow stays open.
+const (
+	udpIdle   = 5 * time.Minute // what RFC 4787 recommends, so servers can still reach a quiet app
+	shortIdle = time.Minute     // for DNS and blocked flows, which nobody else sends to
+)
 
 type udpFlow struct {
 	*gonet.UDPConn
@@ -377,14 +378,14 @@ func (c *udpFlow) Write(b []byte) (int, error) {
 	return c.UDPConn.Write(b)
 }
 
-// receive returns once neither side has sent anything for udpIdle, or the flow is closed.
+// receive returns once neither side has sent anything for idle, or the flow is closed.
 // Read directly into a growing buffer so small datagrams stay small without truncating large ones.
-func (c *udpFlow) receive(f func([]byte)) {
+func (c *udpFlow) receive(idle time.Duration, f func([]byte)) {
 	entry, ready := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventErr)
 	c.wq.EventRegister(&entry)
 	defer c.wq.EventUnregister(&entry)
 	c.touch()
-	timer := time.NewTimer(udpIdle)
+	timer := time.NewTimer(idle)
 	defer timer.Stop()
 	var buf bytes.Buffer
 	dst := io.Discard
@@ -395,7 +396,7 @@ func (c *udpFlow) receive(f func([]byte)) {
 		buf.Reset()
 		_, err := c.ep.Read(dst, tcpip.ReadOptions{})
 		if _, blocked := err.(*tcpip.ErrWouldBlock); blocked {
-			left := udpIdle - time.Since(time.Unix(0, c.last.Load()))
+			left := idle - time.Since(time.Unix(0, c.last.Load()))
 			if left <= 0 {
 				return
 			}
@@ -417,7 +418,7 @@ func (c *udpFlow) receive(f func([]byte)) {
 }
 
 func serveDNSUDP(c *udpFlow, uid int) {
-	c.receive(func(q []byte) {
+	c.receive(shortIdle, func(q []byte) {
 		q = append([]byte(nil), q...)
 		go func() {
 			if a := resolve(q, uid, true); a != nil {
@@ -449,7 +450,7 @@ func forwardUDP(s *state, c *udpFlow, uid int, src, dst netip.AddrPort) {
 		fakeUDP(n.conn, dst, s.cfg.FakeTTL) // the app's first datagram is already waiting, so this goes ahead of it
 	}
 	to, logged := net.UDPAddrFromAddrPort(dst), false
-	c.receive(func(b []byte) {
+	c.receive(udpIdle, func(b []byte) {
 		_, err := n.conn.WriteTo(b, to)
 		if !logged {
 			logged = true
@@ -478,7 +479,7 @@ func forwardTailscaleUDP(ts *tsNode, rt string, c *udpFlow, uid int, dst netip.A
 			c.Write(buf[:n])
 		}
 	}()
-	c.receive(func(b []byte) { out.Write(b) })
+	c.receive(udpIdle, func(b []byte) { out.Write(b) })
 }
 
 var halfCloseIdle = 5 * time.Minute

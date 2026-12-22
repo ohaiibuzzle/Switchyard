@@ -16,7 +16,12 @@ import (
 
 type dialFunc func(addr string) (net.Conn, error)
 
-var netDialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+// Keepalives only have to notice servers that vanished. Probing often would keep waking the radio for
+// every idle connection of every app.
+var netDialer = &net.Dialer{
+	Timeout:         10 * time.Second,
+	KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 10 * time.Minute, Interval: 30 * time.Second, Count: 4},
+}
 
 func directDial(addr string) (net.Conn, error) { return netDialer.Dial("tcp", addr) }
 
