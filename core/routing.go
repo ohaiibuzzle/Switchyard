@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -28,7 +27,8 @@ type config struct {
 	FakeQUIC     bool     `json:"fakeQuic"` // a low-TTL decoy before a QUIC flow's first packet
 	FakeTTL      int      `json:"fakeTtl"`  // for fake QUIC and the fake method; the app sends it (default 8, byedpi's)
 	ProxyURL     string   `json:"proxyUrl"` // socks5://[user:pass@]host:port or http://host:port
-	WGConf       string   `json:"wgConf"`   // wg-quick config text; takes precedence over ProxyURL
+	WGOn         bool     `json:"wgOn"`     // route mode "WireGuard"; takes precedence over ProxyURL
+	WGConf       string   `json:"wgConf"`   // wg-quick config text; empty with WGOn fails closed
 	RouteAll     bool     `json:"routeAll"` // every app goes via WireGuard/proxy/exit node; else only RouteUIDs
 	RouteUIDs    []int    `json:"routeUids"`
 	AllowDomains []string `json:"allowDomains"` // user rules, subdomains included
@@ -113,8 +113,9 @@ func (s *state) blockReason(uid int, udp bool, dst netip.AddrPort) string {
 func routed(s *state, uid int) bool { return s.cfg.RouteAll || s.routed[uid] }
 
 // viaWG returns the tunnel if this flow should use it: app selected and dst inside the peer's AllowedIPs.
+// A tunnel that can't run takes them all, to refuse them.
 func viaWG(s *state, uid int, dst netip.AddrPort) *wgTunnel {
-	if s.wg != nil && routed(s, uid) && s.wg.routes(dst.Addr()) {
+	if s.wg != nil && routed(s, uid) && (s.wg.err != nil || s.wg.routes(dst.Addr())) {
 		return s.wg
 	}
 	return nil
@@ -140,9 +141,7 @@ func upstreamDial(s *state, uid int, dst netip.AddrPort) (net.Conn, string, erro
 		return c, rt, err
 	}
 	if wg := viaWG(s, uid, dst); wg != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		c, err := wg.tnet.dialTCP(ctx, dst)
+		c, err := wg.dial("tcp", dst)
 		return c, "wireguard", err
 	}
 	if s.cfg.ProxyURL != "" && routed(s, uid) {
@@ -242,10 +241,7 @@ func newState(js string) (_ *state, err error) {
 	}()
 	// shortcut: if tsFor/useExit fails after wgFor changed the tunnel, cur keeps the closed one until
 	// the next change; build a two-phase commit if that shows up in practice.
-	wg, err := wgFor(c.WGConf)
-	if err != nil {
-		return nil, err
-	}
+	wg := wgFor(c.WGOn, c.WGConf)
 	ts, err := tsFor(c.TSDir, c.TSHostname, c.TSControlURL, c.TSAuthKey)
 	if err != nil {
 		return nil, fmt.Errorf("tailscale: %w", err)

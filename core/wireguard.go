@@ -27,9 +27,10 @@ type wgConfig struct {
 }
 
 type wgPeer struct {
-	key     string // hex public key
-	uapi    strings.Builder
-	pending string // endpoint host:port whose name didn't resolve yet
+	key  string // hex public key
+	uapi strings.Builder
+	host string // the endpoint, when it's a name for connectLater to look up
+	port uint16
 }
 
 func wgKey(b64 string) (string, error) {
@@ -60,7 +61,7 @@ var onOff = map[string]string{"on": "1", "yes": "1", "off": "0", "no": "0"}
 
 // parseWG reads a wg-quick style config. Settings for DNS (ours) and for a kernel interface (we have
 // none) are ignored; an unknown one is an error, since a misspelled AllowedIPs would bypass the tunnel.
-func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig, error) {
+func parseWG(s string) (*wgConfig, error) {
 	c := &wgConfig{mtu: 1280} // what the official Android apps default to; fits mobile networks
 	// UAPI wants device keys before the first public_key, so the sections build separately.
 	var dev strings.Builder
@@ -161,15 +162,11 @@ func parseWG(s string, resolve func(host string) (netip.Addr, error)) (*wgConfig
 			if err != nil {
 				return nil, fmt.Errorf("Endpoint port %q", port)
 			}
-			ip, err := netip.ParseAddr(host)
-			if err != nil {
-				// shortcut: resolved once at connect, re-import the config if the endpoint's IP changes.
-				if ip, err = resolve(host); err != nil {
-					peer.pending = v
-					continue
-				}
+			if ip, err := netip.ParseAddr(host); err != nil {
+				peer.host, peer.port = host, uint16(p)
+			} else {
+				fmt.Fprintf(&peer.uapi, "endpoint=%s\n", netip.AddrPortFrom(ip, uint16(p)))
 			}
-			fmt.Fprintf(&peer.uapi, "endpoint=%s\n", netip.AddrPortFrom(ip, uint16(p)))
 		case "peer.allowedips":
 			for _, a := range list() {
 				p, ok := parsePrefix(a)
@@ -220,6 +217,7 @@ type wgTunnel struct {
 	src  string
 	dev  *device.Device
 	tnet *wgTun
+	err  error // why this config can't run; the tunnel then refuses every flow routed to it
 }
 
 var (
@@ -234,44 +232,53 @@ func systemResolve(host string) (netip.Addr, error) {
 	if err != nil || len(ips) == 0 {
 		return netip.Addr{}, fmt.Errorf("resolve %s: %v", host, err)
 	}
-	return ips[0].Unmap(), nil
+	return preferV4(ips), nil
 }
 
-// wgFor returns a running tunnel for src, reusing the current one when src is
-// unchanged so unrelated reconfigures don't drop VPN flows. Empty src stops it.
-func wgFor(src string) (*wgTunnel, error) {
+// preferV4 picks as WireGuard's Android app does: a v6 endpoint is lost on moving to a v4-only network.
+func preferV4(ips []netip.Addr) netip.Addr {
+	for _, ip := range ips {
+		if ip = ip.Unmap(); ip.Is4() {
+			return ip
+		}
+	}
+	return ips[0]
+}
+
+// wgFor returns the tunnel for src, reusing the running one when src is unchanged so unrelated
+// reconfigures don't drop VPN flows; off stops it. The selected config is the only truth: if it can't
+// run, the tunnel carries the error and refuses its flows, rather than an older one staying up.
+func wgFor(on bool, src string) *wgTunnel {
 	wgMu.Lock()
 	defer wgMu.Unlock()
-	if wgCur != nil && wgCur.src == src {
-		return wgCur, nil
+	if on && wgCur != nil && wgCur.src == src && wgCur.err == nil {
+		return wgCur
 	}
-	var c *wgConfig
-	if src != "" {
-		var err error
-		// Parse before closing, so a typo in a new config doesn't kill the working tunnel.
-		if c, err = parseWG(src, systemResolve); err != nil {
-			return nil, fmt.Errorf("wireguard: %w", err)
-		}
-		for _, p := range c.peers {
-			if p.pending != "" && wgCur != nil {
-				return nil, fmt.Errorf("wireguard: can't resolve %s", p.pending)
-			}
-		}
-	}
-	if wgCur != nil {
+	if wgCur != nil && wgCur.dev != nil {
 		wgCur.dev.Close()
-		wgCur = nil
 	}
-	if c == nil {
-		return nil, nil
+	wgCur = nil
+	if on {
+		t, err := openWG(src)
+		if err != nil {
+			logf("wireguard: %v", err)
+			t = &wgTunnel{err: err}
+		}
+		t.src = src
+		wgCur = t
 	}
-	t, err := startWG(c, systemResolve)
+	return wgCur
+}
+
+func openWG(src string) (*wgTunnel, error) {
+	if src == "" {
+		return nil, errors.New("no config added yet")
+	}
+	c, err := parseWG(src)
 	if err != nil {
-		return nil, fmt.Errorf("wireguard: %w", err)
+		return nil, err
 	}
-	t.src = src
-	wgCur = t
-	return t, nil
+	return startWG(c, systemResolve)
 }
 
 func startWG(c *wgConfig, resolve func(string) (netip.Addr, error)) (*wgTunnel, error) {
@@ -286,6 +293,7 @@ func startWG(c *wgConfig, resolve func(string) (netip.Addr, error)) (*wgTunnel, 
 		dev.Close()
 		return nil, err
 	}
+	dev.DisableSomeRoamingForBrokenMobileSemantics() // as the official mobile apps do
 	if err := dev.Up(); err != nil {
 		dev.Close()
 		return nil, err
@@ -293,13 +301,25 @@ func startWG(c *wgConfig, resolve func(string) (netip.Addr, error)) (*wgTunnel, 
 	// WireGuard handshakes lazily, on first packet. Kick it now so the status is real
 	// and the first app connection doesn't pay for the handshake.
 	for _, p := range c.peers {
-		if p.pending != "" {
+		if p.host != "" {
 			go connectLater(dev, p, resolve)
 		} else {
 			kick(dev, p.key)
 		}
 	}
 	return &wgTunnel{wgConfig: c, dev: dev, tnet: tnet}, nil
+}
+
+func (t *wgTunnel) dial(network string, dst netip.AddrPort) (net.Conn, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
+	if network == "udp" {
+		return t.tnet.dialUDP(dst)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return t.tnet.dialTCP(ctx, dst)
 }
 
 func kick(dev *device.Device, key string) {
@@ -311,23 +331,36 @@ func kick(dev *device.Device, key string) {
 	}
 }
 
-// connectLater retries an endpoint name until it resolves, so starting before the network is up
-// (Always-on at boot) still filters: the tunnel's flows fail meanwhile, everything else works.
+// connectLater is the only place endpoint names are looked up. It retries until one resolves, so
+// starting before the network is up (Always-on at boot) still filters; the tunnel's flows fail meanwhile.
+// shortcut: resolved once per start, restart the VPN if the server's IP changes.
 func connectLater(dev *device.Device, p *wgPeer, resolve func(string) (netip.Addr, error)) {
-	host, port, _ := net.SplitHostPort(p.pending)
-	for {
-		if ip, err := resolve(host); err == nil {
-			if dev.IpcSet(fmt.Sprintf("public_key=%s\nupdate_only=true\nendpoint=%s\n", p.key, net.JoinHostPort(ip.String(), port))) == nil {
+	for wait := 3 * time.Second; ; wait = min(2*wait, 30*time.Second) {
+		ip, err := resolve(p.host)
+		if err == nil {
+			if dev.IpcSet(fmt.Sprintf("public_key=%s\nupdate_only=true\nendpoint=%s\n", p.key, netip.AddrPortFrom(ip, p.port))) == nil {
+				dev.DisableSomeRoamingForBrokenMobileSemantics()
 				kick(dev, p.key)
 			}
 			return
 		}
+		logf("wireguard: %v, retrying in %v", err, wait)
 		select {
 		case <-dev.Wait():
 			return
-		case <-time.After(3 * time.Second):
+		case <-time.After(wait):
 		}
 	}
+}
+
+// WgError says why the selected WireGuard config can't run, or "".
+func WgError() string {
+	wgMu.Lock()
+	defer wgMu.Unlock()
+	if wgCur == nil || wgCur.err == nil {
+		return ""
+	}
+	return wgCur.err.Error()
 }
 
 // WgHandshakeAge is seconds since the newest peer handshake: -1 = none yet, -2 = WireGuard off.
@@ -335,7 +368,7 @@ func WgHandshakeAge() int64 {
 	wgMu.Lock()
 	t := wgCur
 	wgMu.Unlock()
-	if t == nil {
+	if t == nil || t.err != nil {
 		return -2
 	}
 	st, err := t.dev.IpcGet()

@@ -142,7 +142,7 @@ func Stop() {
 
 // closeTunnels stops the WireGuard and Tailscale nodes, which outlive any one state snapshot.
 func closeTunnels() {
-	wgFor("")
+	wgFor(false, "")
 	tsFor("", "", "", "")
 }
 
@@ -381,7 +381,7 @@ func forwardUDP(s *state, c *udpFlow, uid int, dst netip.AddrPort) {
 		out, err = ts.dial("udp", dst)
 	} else if wg := viaWG(s, uid, dst); wg != nil {
 		rt = "wireguard"
-		out, err = wg.tnet.dialUDP(dst)
+		out, err = wg.dial("udp", dst)
 	} else {
 		out, err = net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(dst))
 	}

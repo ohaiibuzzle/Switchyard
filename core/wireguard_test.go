@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -53,12 +54,7 @@ Endpoint = vpn.example:51820
 AllowedIPs = 0.0.0.0/0, ::/0
 PersistentKeepalive = 25
 `, b64(priv), b64(pub), b64(pub))
-	c, err := parseWG(conf, func(h string) (netip.Addr, error) {
-		if h != "vpn.example" {
-			t.Fatalf("resolved %q", h)
-		}
-		return netip.MustParseAddr("203.0.113.7"), nil
-	})
+	c, err := parseWG(conf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,11 +63,14 @@ PersistentKeepalive = 25
 	}
 	for _, want := range []string{
 		"private_key=" + hex.EncodeToString(priv), "public_key=" + hex.EncodeToString(pub),
-		"endpoint=203.0.113.7:51820", "allowed_ip=::/0", "persistent_keepalive_interval=25",
+		"allowed_ip=::/0", "persistent_keepalive_interval=25",
 	} {
 		if !strings.Contains(c.uapi, want+"\n") {
 			t.Errorf("uapi missing %q:\n%s", want, c.uapi)
 		}
+	}
+	if p := c.peers[0]; p.host != "vpn.example" || p.port != 51820 || strings.Contains(c.uapi, "endpoint=") {
+		t.Errorf("endpoint name must wait for connectLater: %q %d", p.host, p.port)
 	}
 	pk := strings.Index(c.uapi, "public_key=")
 	for _, dev := range []string{"private_key=", "jc=4\n"} {
@@ -80,13 +79,13 @@ PersistentKeepalive = 25
 		}
 	}
 
-	split, _ := parseWG(strings.Replace(conf, "0.0.0.0/0, ::/0", "10.0.0.0/8", 1), func(string) (netip.Addr, error) { return netip.MustParseAddr("203.0.113.7"), nil })
+	split, _ := parseWG(strings.Replace(conf, "0.0.0.0/0, ::/0", "10.0.0.0/8", 1))
 	if split.routes(netip.MustParseAddr("1.2.3.4")) || !split.routes(netip.MustParseAddr("10.1.2.3")) {
 		t.Error("split tunnel AllowedIPs not honoured")
 	}
 
 	for _, bad := range []string{"", "[Interface]\nPrivateKey = nope", "[Peer]\nPublicKey = " + b64(pub)} {
-		if _, err := parseWG(bad, nil); err == nil {
+		if _, err := parseWG(bad); err == nil {
 			t.Errorf("want error for %q", bad)
 		}
 	}
@@ -195,11 +194,11 @@ func loopback(t *testing.T, iface string) {
 	if WgHandshakeAge() != -2 {
 		t.Fatal("want -2 before start")
 	}
-	tun, err := wgFor(conf)
-	if err != nil {
-		t.Fatal(err)
+	tun := wgFor(true, conf)
+	if tun.err != nil {
+		t.Fatal(tun.err)
 	}
-	defer wgFor("")
+	defer wgFor(false, "")
 	// No traffic yet: the startup kick alone must complete a handshake.
 	for i := 0; WgHandshakeAge() < 0; i++ {
 		if i == 50 {
@@ -207,7 +206,7 @@ func loopback(t *testing.T, iface string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if again, _ := wgFor(conf); again != tun {
+	if wgFor(true, conf) != tun {
 		t.Fatal("same config must reuse the running tunnel")
 	}
 
@@ -249,7 +248,7 @@ func TestParseWGPeers(t *testing.T) {
 	_, k1 := keypair(t)
 	_, k2 := keypair(t)
 	iface := "[Interface]\nPrivateKey=" + b64(k1) + "\nAddress=10.0.0.2\n"
-	c, err := parseWG(iface+"[Peer]\nPublicKey="+b64(k1)+"\nAllowedIPs=10.1.0.0/16\n[Peer]\nEndpoint=192.0.2.2:2\nAllowedIPs=10.2.0.1\nPersistentKeepalive=off\nPublicKey="+b64(k2)+"\n", nil)
+	c, err := parseWG(iface + "[Peer]\nPublicKey=" + b64(k1) + "\nAllowedIPs=10.1.0.0/16\n[Peer]\nEndpoint=192.0.2.2:2\nAllowedIPs=10.2.0.1\nPersistentKeepalive=off\nPublicKey=" + b64(k2) + "\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,10 +257,10 @@ func TestParseWGPeers(t *testing.T) {
 	if !strings.HasSuffix(c.uapi, want) {
 		t.Errorf("got:\n%s\nwant suffix:\n%s", c.uapi, want)
 	}
-	if _, err := parseWG(iface+"[Peer]\nAllowedIPs=::/0\n", nil); err == nil {
+	if _, err := parseWG(iface + "[Peer]\nAllowedIPs=::/0\n"); err == nil {
 		t.Error("a peer without a key must fail")
 	}
-	if _, err := parseWG("[Interface]\nPrivateKey=secretTypo\n", nil); err == nil || strings.Contains(err.Error(), "secretTypo") {
+	if _, err := parseWG("[Interface]\nPrivateKey=secretTypo\n"); err == nil || strings.Contains(err.Error(), "secretTypo") {
 		t.Errorf("error must not quote the key: %v", err)
 	}
 }
@@ -295,12 +294,17 @@ func TestWireGuardLateEndpoint(t *testing.T) {
 	cPriv, cPub := keypair(t)
 	awg := "jc=4\njmin=40\njmax=70\ns1=15\ns2=18\nh1=123456\nh2=234567\nh3=345678\nh4=456789\n"
 	port := echoPeer(t, sPriv, cPub, awg)
-	c, err := parseWG(fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.9.0.2\n%s[Peer]\nPublicKey=%s\nEndpoint=vpn.example:%s\nAllowedIPs=0.0.0.0/0\n", b64(cPriv), awg, b64(sPub), port),
-		func(string) (netip.Addr, error) { return netip.Addr{}, errors.New("offline") })
+	c, err := parseWG(fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.9.0.2\n%s[Peer]\nPublicKey=%s\nEndpoint=vpn.example:%s\nAllowedIPs=0.0.0.0/0\n", b64(cPriv), awg, b64(sPub), port))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tun, err := startWG(c, func(string) (netip.Addr, error) { return netip.MustParseAddr("127.0.0.1"), nil })
+	tries := 0
+	tun, err := startWG(c, func(string) (netip.Addr, error) {
+		if tries++; tries == 1 {
+			return netip.Addr{}, errors.New("offline")
+		}
+		return netip.MustParseAddr("127.0.0.1"), nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +326,7 @@ func TestWireGuardCloseUnderLoad(t *testing.T) {
 	priv, pub := keypair(t)
 	conf := fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.0.0.2\n[Peer]\nPublicKey=%s\nEndpoint=127.0.0.1:9\nAllowedIPs=0.0.0.0/0\n", b64(priv), b64(pub))
 	for range 100 {
-		c, err := parseWG(conf, nil)
+		c, err := parseWG(conf)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -355,7 +359,7 @@ func TestParseWGSettings(t *testing.T) {
 		"unknown interface key": conf("Jx=4", all),
 		"peer key in interface": conf(all, all),
 	} {
-		if _, err := parseWG(bad, nil); err == nil {
+		if _, err := parseWG(bad); err == nil {
 			t.Errorf("%s: want an error", name)
 		}
 	}
@@ -384,7 +388,7 @@ RejectAfterTime = 180
 KeepaliveTimeout = 10
 MaxHandshakeAttempts = 18
 RandomTrailers = on
-DisableCookies = off`, all+"\nPersistentKeepalive=25-35"), nil)
+DisableCookies = off`, all+"\nPersistentKeepalive=25-35"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,5 +404,49 @@ DisableCookies = off`, all+"\nPersistentKeepalive=25-35"), nil)
 		if !strings.Contains(c.uapi, want) {
 			t.Errorf("uapi lacks %q", want)
 		}
+	}
+}
+
+// A selected config that can't run must block the traffic meant for it and nothing else.
+func TestWireGuardBrokenConfig(t *testing.T) {
+	defer wgFor(false, "")
+	web := netip.MustParseAddrPort("192.0.2.1:443")
+	load := func(conf string) *state {
+		js, _ := json.Marshal(map[string]any{"dnsUpstream": "https://dns.example/dns-query", "dnsBootstrap": []string{"192.0.2.53"}, "wgOn": true, "wgConf": conf, "routeUids": []int{7}})
+		s, err := newState(string(js))
+		if err != nil {
+			t.Fatalf("a bad tunnel must not reject the whole config: %v", err)
+		}
+		t.Cleanup(func() { s.up.Close() })
+		return s
+	}
+	for _, conf := range []string{"", "[Interface]\nnonsense"} {
+		s := load(conf)
+		for _, network := range []string{"tcp", "udp"} {
+			if c, err := viaWG(s, 7, web).dial(network, web); err == nil || c != nil {
+				t.Errorf("%q: %s flow must be refused", conf, network)
+			}
+		}
+		if viaWG(s, 8, web) != nil {
+			t.Errorf("%q: an app that isn't routed must go direct", conf)
+		}
+		if WgError() == "" || WgHandshakeAge() != -2 {
+			t.Errorf("%q: error %q, age %d", conf, WgError(), WgHandshakeAge())
+		}
+	}
+	// Switching between names that don't resolve must still follow the selection.
+	priv, pub := keypair(t)
+	for _, host := range []string{"a.invalid", "b.invalid"} {
+		conf := fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.0.0.2\n[Peer]\nPublicKey=%s\nEndpoint=%s:1\nAllowedIPs=0.0.0.0/0\n", b64(priv), b64(pub), host)
+		if s := load(conf); s.wg.peers[0].host != host || WgError() != "" {
+			t.Errorf("selected %s, engine runs %+v, error %q", host, s.wg.peers[0], WgError())
+		}
+	}
+}
+
+func TestPreferV4(t *testing.T) {
+	v4, v6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")
+	if preferV4([]netip.Addr{v6, v4}) != v4 || preferV4([]netip.Addr{v6}) != v6 {
+		t.Error("want v4 when there is one, else v6")
 	}
 }

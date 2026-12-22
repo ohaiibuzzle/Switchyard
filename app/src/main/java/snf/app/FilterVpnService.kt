@@ -38,6 +38,8 @@ class FilterVpnService : VpnService(), snf.core.Callback {
             private set
         var lastError by mutableStateOf<String?>(null)
             private set
+        var wgError by mutableStateOf<String?>(null) // the filter runs, but the selected WireGuard config can't
+            private set
         var alwaysOn by mutableStateOf(false) // the system runs us as the Always-on VPN
             private set
 
@@ -76,6 +78,7 @@ class FilterVpnService : VpnService(), snf.core.Callback {
                 if (!running) return@execute // a start still queued reads the latest settings itself
                 try { snf.core.Core.reconfigure(Settings.of(app).configJson()); lastError = null }
                 catch (e: Exception) { lastError = e.message; Log.e("snf", "reconfigure", e) }
+                wgError = snf.core.Core.wgError().ifEmpty { null }
             }
         }
     }
@@ -114,6 +117,7 @@ class FilterVpnService : VpnService(), snf.core.Callback {
             if (running) snf.core.Core.stop()
             snf.core.Core.start(pfd.detachFd().toLong(), MTU.toLong(), config, this)
             lastError = null
+            wgError = snf.core.Core.wgError().ifEmpty { null }
             // Only true once our tunnel is established. shortcut: read at start, so toggling Always-on shows after a restart.
             alwaysOn = isAlwaysOn
             running = true
@@ -174,6 +178,7 @@ class FilterVpnService : VpnService(), snf.core.Callback {
         listTimer?.cancel(false)
         snf.core.Core.stop()
         running = false
+        wgError = null
         alwaysOn = false
         refreshTile()
         stopForeground(STOP_FOREGROUND_REMOVE)

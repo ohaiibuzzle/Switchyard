@@ -241,6 +241,7 @@ class Settings private constructor(ctx: Context) {
         put("fakeQuic", fakeQuic)
         put("fakeTtl", fakeTtl)
         put("proxyUrl", if (routeMode == "proxy") proxyUrl else "")
+        put("wgOn", routeMode == "wg")
         put("wgConf", if (routeMode == "wg") activeWg()?.conf.orEmpty() else "")
         put("routeAll", routeAll)
         put("routeUids", JSONArray(routedUids.toList()))

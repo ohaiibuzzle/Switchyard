@@ -24,7 +24,7 @@ import kotlin.time.Duration.Companion.seconds
 @Composable
 fun WgStatus() {
     var age by remember { mutableLongStateOf(-2L) }
-    val err = FilterVpnService.lastError
+    val err = FilterVpnService.wgError ?: FilterVpnService.lastError
     // Off the main thread: it waits on the tunnel lock, held for seconds while a profile starts.
     LaunchedEffect(Unit) { while (true) { age = withContext(Dispatchers.IO) { snf.core.Core.wgHandshakeAge() }; delay(1.seconds) } }
     val (text, ok) = when {
@@ -52,7 +52,7 @@ fun WgProfiles(s: Settings) {
     var editOld by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<String?>(null) }
 
-    if (profiles.isNotEmpty()) Box(Modifier.padding(16.dp)) { WgStatus() }
+    if (profiles.isNotEmpty() || FilterVpnService.wgError != null) Box(Modifier.padding(16.dp)) { WgStatus() }
     profiles.forEach { p ->
         ListItem(
             headlineContent = { Text(p.name) },
