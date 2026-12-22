@@ -109,7 +109,7 @@ func attachTun(st *stack.Stack, ep stack.LinkEndpoint) error {
 	return nil
 }
 
-// Reconfigure swaps settings without dropping the tunnel. Existing flows keep their verdicts.
+// Reconfigure swaps settings without dropping the tunnel. Open flows keep their route, but not their verdict.
 func Reconfigure(cfg string) error {
 	mu.Lock()
 	defer mu.Unlock()
@@ -121,6 +121,7 @@ func Reconfigure(cfg string) error {
 		return err
 	}
 	swap(s)
+	recheckFlows(s)
 	logf("reconfigured, upstream %s", s.cfg.DNSUpstream)
 	return nil
 }
@@ -132,12 +133,29 @@ func Stop() {
 		return
 	}
 	stk.Destroy()
-	unix.Close(tun) // fdbased doesn't own the fd
+	closeTun(tun) // fdbased doesn't own the fd
 	stk = nil
 	swap(nil)
+	endFlows()
 	ClearEvents()
 	closeTunnels()
 	logf("stopped")
+}
+
+// closeTun takes the VPN down at once, but keeps the fd's number on /dev/null for a while: a reply being
+// written as the stack went away would otherwise land in whatever file got the number next.
+func closeTun(fd int) {
+	null, err := unix.Open("/dev/null", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		unix.Close(fd)
+		return
+	}
+	defer unix.Close(null)
+	if unix.Dup3(null, fd, unix.O_CLOEXEC) != nil {
+		unix.Close(fd)
+		return
+	}
+	time.AfterFunc(10*time.Second, func() { unix.Close(fd) })
 }
 
 // closeTunnels stops the WireGuard and Tailscale nodes, which outlive any one state snapshot.
@@ -151,19 +169,27 @@ func addrPort(a tcpip.Address, p uint16) netip.AddrPort {
 	return netip.AddrPortFrom(ip.Unmap(), p)
 }
 
+// owner returns the uid of the app a flow belongs to; -1 if unknown or if s has no use for it.
+func owner(s *state, proto int, src, dst netip.AddrPort) int {
+	if c := cb.Load(); c != nil && s.needsUID(dst.Port()) {
+		return (*c).UidFor(proto, src.Addr().String(), int(src.Port()), dst.Addr().String(), int(dst.Port()))
+	}
+	return -1
+}
+
+func protoName(proto int) string {
+	if proto == unix.IPPROTO_UDP {
+		return "udp"
+	}
+	return "tcp"
+}
+
 // verdict returns the owning uid and, if the flow must be dropped, why (else "").
 func verdict(s *state, proto int, src, dst netip.AddrPort) (int, string) {
-	uid := -1
-	if c := cb.Load(); c != nil && s.needsUID(dst.Port()) {
-		uid = (*c).UidFor(proto, src.Addr().String(), int(src.Port()), dst.Addr().String(), int(dst.Port()))
-	}
+	uid := owner(s, proto, src, dst)
 	why := s.blockReason(uid, proto == unix.IPPROTO_UDP, dst)
 	if why != "" {
-		name := "tcp"
-		if proto == unix.IPPROTO_UDP {
-			name = "udp"
-		}
-		logFlow(uid, name, dst, "block", why, nil)
+		logFlow(uid, protoName(proto), dst, "block", why, nil)
 	}
 	return uid, why
 }
@@ -181,9 +207,13 @@ func onTCP(r *tcp.ForwarderRequest) {
 		r.Complete(true)
 		return
 	}
+	f := &flow{proto: unix.IPPROTO_TCP, src: src, dst: dst, uid: uid}
 	if dst.Port() == 53 {
 		if c := accept(r); c != nil {
-			go serveDNSTCP(c, uid)
+			f.close = func() { reset(c) }
+			track(s, f)
+			defer untrack(f)
+			serveDNSTCP(c, uid)
 		}
 		return
 	}
@@ -200,10 +230,24 @@ func onTCP(r *tcp.ForwarderRequest) {
 		out.Close()
 		return
 	}
+	f.close = func() { reset(c); reset(out) }
+	track(s, f)
+	defer untrack(f)
 	forwardTCP(s, c, out, dst)
 }
 
-func accept(r *tcp.ForwarderRequest) *gonet.TCPConn {
+// tcpConn adds net.TCPConn's SetLinger to gonet's conn, for reset.
+type tcpConn struct {
+	*gonet.TCPConn
+	ep tcpip.Endpoint
+}
+
+func (c *tcpConn) SetLinger(sec int) error {
+	c.ep.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: sec >= 0, Timeout: time.Duration(sec) * time.Second})
+	return nil
+}
+
+func accept(r *tcp.ForwarderRequest) *tcpConn {
 	var wq waiter.Queue
 	ep, e := r.CreateEndpoint(&wq)
 	if e != nil {
@@ -211,7 +255,7 @@ func accept(r *tcp.ForwarderRequest) *gonet.TCPConn {
 		return nil
 	}
 	r.Complete(false)
-	return gonet.NewTCPConn(&wq, ep)
+	return &tcpConn{gonet.NewTCPConn(&wq, ep), ep}
 }
 
 func onUDP(r *udp.ForwarderRequest) bool {
@@ -234,6 +278,13 @@ func onUDP(r *udp.ForwarderRequest) bool {
 func handleUDP(s *state, c *udpFlow, src, dst netip.AddrPort) {
 	defer c.Close()
 	uid, why := verdict(s, unix.IPPROTO_UDP, src, dst)
+	if !udpFlows.add(uid, maxUDPFlows) {
+		return
+	}
+	defer udpFlows.done(uid)
+	f := &flow{proto: unix.IPPROTO_UDP, src: src, dst: dst, uid: uid, blocked: why != "", close: func() { c.Close() }}
+	track(s, f)
+	defer untrack(f)
 	switch {
 	case why != "":
 		// Swallow the flow until it goes quiet, so retransmits hit this endpoint
@@ -242,12 +293,17 @@ func handleUDP(s *state, c *udpFlow, src, dst netip.AddrPort) {
 	case dst.Port() == 53:
 		serveDNSUDP(c, uid)
 	default:
-		forwardUDP(s, c, uid, dst)
+		forwardUDP(s, c, uid, src, dst)
 	}
 }
 
 // resolve answers one DNS query: sinkhole if blocked, else ask the secure upstream.
+// Returns nil to drop it: malformed, or the app has too many waiting.
 func resolve(q []byte, uid int, udp bool) []byte {
+	if !lookups.add(uid, maxLookups) {
+		return nil
+	}
+	defer lookups.done(uid)
 	s := cur.Load()
 	m := new(dns.Msg)
 	if s == nil || m.Unpack(q) != nil {
@@ -371,35 +427,48 @@ func serveDNSUDP(c *udpFlow, uid int) {
 	})
 }
 
-func forwardUDP(s *state, c *udpFlow, uid int, dst netip.AddrPort) {
+// forwardUDP logs with the first datagram, since an unconnected socket finds a missing route only then.
+func forwardUDP(s *state, c *udpFlow, uid int, src, dst netip.AddrPort) {
 	// shortcut: with a proxy, UDP other than QUIC goes direct (no SOCKS5 UDP ASSOCIATE); WireGuard does carry UDP.
-	var out net.Conn
-	var err error
-	rt := "direct"
-	if ts, via := viaTS(s, uid, dst); ts != nil {
-		rt = via
-		out, err = ts.dial("udp", dst)
-	} else if wg := viaWG(s, uid, dst); wg != nil {
-		rt = "wireguard"
-		out, err = wg.dial("udp", dst)
-	} else {
-		out, err = net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(dst))
+	if ts, rt := viaTS(s, uid, dst); ts != nil {
+		forwardTailscaleUDP(ts, rt, c, uid, dst)
+		return
 	}
+	rt := "direct"
+	wg := viaWG(s, uid, dst)
+	if wg != nil {
+		rt = "wireguard"
+	}
+	n, err := joinNAT(natKey{src, wg}, dst, c)
+	if err != nil {
+		logFlow(uid, "udp", dst, "allow", rt, err)
+		return
+	}
+	defer n.leave(dst, c)
+	if s.cfg.FakeQUIC && dst.Port() == 443 {
+		fakeUDP(n.conn, dst, s.cfg.FakeTTL) // the app's first datagram is already waiting, so this goes ahead of it
+	}
+	to, logged := net.UDPAddrFromAddrPort(dst), false
+	c.receive(func(b []byte) {
+		_, err := n.conn.WriteTo(b, to)
+		if !logged {
+			logged = true
+			logFlow(uid, "udp", dst, "allow", rt, err)
+		}
+	})
+}
+
+// shortcut: a socket per destination, as tsnet can't send to any address from one; direct
+// connections between apps over an exit node may fail, revisit if tsnet learns to.
+func forwardTailscaleUDP(ts *tsNode, rt string, c *udpFlow, uid int, dst netip.AddrPort) {
+	out, err := ts.dial("udp", dst)
 	logFlow(uid, "udp", dst, "allow", rt, err)
 	if err != nil {
 		return
 	}
 	defer out.Close()
-	if s.cfg.FakeQUIC && dst.Port() == 443 {
-		fakeUDP(out, s.cfg.FakeTTL) // the app's first datagram is already waiting, so this goes ahead of it
-	}
 	go func() {
 		defer c.Close()
-		if sock, ok := out.(*net.UDPConn); ok {
-			directReplies(sock, c)
-			return
-		}
-		// Tunnel sockets expose only blocking reads, so reserve space for a whole datagram.
 		buf := make([]byte, 65535)
 		for {
 			n, err := out.Read(buf)
@@ -410,45 +479,6 @@ func forwardUDP(s *state, c *udpFlow, uid int, dst netip.AddrPort) {
 		}
 	}()
 	c.receive(func(b []byte) { out.Write(b) })
-}
-
-var replyBuffers = sync.Pool{New: func() any { return new([65535]byte) }}
-
-func directReplies(sock *net.UDPConn, dst io.Writer) {
-	raw, err := sock.SyscallConn()
-	if err != nil {
-		return
-	}
-	var buf *[65535]byte
-	var n int
-	read := func(fd uintptr) bool {
-		buf = replyBuffers.Get().(*[65535]byte)
-		for {
-			n, _, err = unix.Recvfrom(int(fd), buf[:], unix.MSG_DONTWAIT)
-			if err != unix.EINTR {
-				break
-			}
-		}
-		if err == unix.EAGAIN {
-			// Release the buffer before the runtime parks this idle socket.
-			replyBuffers.Put(buf)
-			buf = nil
-			return false
-		}
-		return true
-	}
-	for {
-		if raw.Read(read) != nil {
-			return
-		}
-		if err != nil {
-			replyBuffers.Put(buf)
-			return
-		}
-		dst.Write(buf[:n])
-		replyBuffers.Put(buf)
-		buf = nil
-	}
 }
 
 var halfCloseIdle = 5 * time.Minute
@@ -465,16 +495,24 @@ func (m *meter) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func forwardTCP(s *state, c *gonet.TCPConn, out net.Conn, dst netip.AddrPort) {
+func forwardTCP(s *state, c *tcpConn, out net.Conn, dst netip.AddrPort) {
 	defer c.Close()
 	defer out.Close()
+	// A failure on either side reaches the other as one.
+	cut := func() {
+		reset(c)
+		reset(out)
+	}
 
 	// Server->client starts first so server-speaks-first protocols aren't stalled by firstFlight.
 	done := make(chan struct{})
 	replies := &meter{Conn: out}
 	go func() {
-		io.Copy(c, replies)
-		c.CloseWrite()
+		if _, err := io.Copy(c, replies); err != nil {
+			cut()
+		} else {
+			c.CloseWrite()
+		}
 		close(done)
 	}()
 
@@ -489,10 +527,12 @@ func forwardTCP(s *state, c *gonet.TCPConn, out net.Conn, dst netip.AddrPort) {
 		head, tail = desyncHTTP(firstFlight(c))
 	}
 	if len(head) > 0 && writeFirstFlight(out, head, tail, plan) != nil {
+		cut()
 		return
 	}
 	if _, err := io.Copy(out, c); err != nil {
-		return // the app reset, or the engine stopped: nobody is left to read the server's half
+		cut()
+		return
 	}
 	if tc, ok := out.(halfCloseConn); ok {
 		tc.CloseWrite()
@@ -505,6 +545,7 @@ func forwardTCP(s *state, c *gonet.TCPConn, out net.Conn, dst netip.AddrPort) {
 			return
 		case <-time.After(halfCloseIdle):
 			if replies.n.Load() == before {
+				cut()
 				return
 			}
 		}

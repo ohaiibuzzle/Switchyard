@@ -115,7 +115,12 @@ func TestDirectReplies(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		directReplies(client, sink)
+		directReplies(client, func(b []byte, from netip.AddrPort) {
+			if from != server.LocalAddr().(*net.UDPAddr).AddrPort() {
+				t.Errorf("reply from %v", from)
+			}
+			sink.Write(b)
+		})
 	}()
 	for _, size := range []int{0, 60000, 17} {
 		want := bytes.Repeat([]byte{0xcd}, size)
@@ -182,6 +187,13 @@ func newLoopStack(t *testing.T) *stack.Stack {
 
 var loopIP = tcpip.AddrFrom4([4]byte{127, 0, 0, 1})
 
+func app2engine(st *stack.Stack, c net.Conn) *tcpConn {
+	l, r := c.LocalAddr().(*net.TCPAddr), c.RemoteAddr().(*net.TCPAddr)
+	ep := st.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, stack.TransportEndpointID{
+		LocalAddress: loopIP, LocalPort: uint16(l.Port), RemoteAddress: loopIP, RemotePort: uint16(r.Port)}, 1)
+	return &tcpConn{c.(*gonet.TCPConn), ep.(tcpip.Endpoint)}
+}
+
 // startFlow runs forwardTCP between an app on st and a real server socket; done closes when it returns.
 func startFlow(t *testing.T, st *stack.Stack) (app *gonet.TCPConn, server net.Conn, done chan struct{}) {
 	addr := tcpip.FullAddress{Addr: loopIP, Port: 8000}
@@ -212,7 +224,7 @@ func startFlow(t *testing.T, st *stack.Stack) (app *gonet.TCPConn, server net.Co
 	done = make(chan struct{})
 	go func() {
 		defer close(done)
-		forwardTCP(&state{}, in.(*gonet.TCPConn), out, netip.MustParseAddrPort("192.0.2.1:22"))
+		forwardTCP(&state{}, app2engine(st, in), out, netip.MustParseAddrPort("192.0.2.1:22"))
 	}()
 	return app, server, done
 }

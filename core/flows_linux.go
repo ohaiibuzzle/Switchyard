@@ -1,0 +1,123 @@
+package core
+
+import (
+	"maps"
+	"net"
+	"net/netip"
+	"slices"
+	"sync"
+
+	"golang.org/x/sys/unix"
+)
+
+// Without a cap, one app can fill our memory, and Android killing us turns the filter off.
+const (
+	maxLookups  = 256  // DNS queries one app may have waiting
+	maxUDPFlows = 4096 // UDP flows one app may have open, blocked ones included
+)
+
+// perApp counts something for each uid.
+type perApp struct {
+	mu sync.Mutex
+	n  map[int]int
+}
+
+var lookups, udpFlows = &perApp{n: map[int]int{}}, &perApp{n: map[int]int{}}
+
+func (p *perApp) add(uid, limit int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.n[uid] >= limit {
+		return false
+	}
+	p.n[uid]++
+	return true
+}
+
+func (p *perApp) done(uid int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.n[uid]--; p.n[uid] == 0 {
+		delete(p.n, uid)
+	}
+}
+
+// flow is an open flow, kept so that new settings can end it.
+type flow struct {
+	proto    int
+	src, dst netip.AddrPort
+	uid      int
+	blocked  bool // a swallowed UDP flow
+	close    func()
+}
+
+var (
+	flowsMu sync.Mutex
+	flows   = map[*flow]struct{}{}
+)
+
+// track registers a flow judged under s, and judges it again if the settings changed meanwhile.
+func track(s *state, f *flow) {
+	flowsMu.Lock()
+	flows[f] = struct{}{}
+	flowsMu.Unlock()
+	switch now := cur.Load(); now {
+	case s:
+	case nil:
+		f.close()
+	default:
+		f.recheck(now)
+	}
+}
+
+func untrack(f *flow) {
+	flowsMu.Lock()
+	defer flowsMu.Unlock()
+	delete(flows, f)
+}
+
+func openFlows() []*flow {
+	flowsMu.Lock()
+	defer flowsMu.Unlock()
+	return slices.Collect(maps.Keys(flows))
+}
+
+// endFlows is for Stop, once cur is nil. Destroying the stack isn't enough: nobody reads the app's
+// side of a half-closed flow anymore, so it would wait for a silent server.
+func endFlows() {
+	for _, f := range openFlows() {
+		f.close()
+	}
+}
+
+// recheckFlows ends the open flows that s decides differently on: a newly blocked one is cut, and a
+// swallowed one is let go, so the app's next packet starts afresh.
+func recheckFlows(s *state) {
+	for _, f := range openFlows() {
+		f.recheck(s)
+	}
+}
+
+func (f *flow) recheck(s *state) {
+	uid := f.uid
+	if uid < 0 { // nobody needed the owner when it started
+		uid = owner(s, f.proto, f.src, f.dst)
+	}
+	why := s.blockReason(uid, f.proto == unix.IPPROTO_UDP, f.dst)
+	if (why != "") == f.blocked {
+		return
+	}
+	if why != "" {
+		logFlow(uid, protoName(f.proto), f.dst, "block", why, nil)
+	}
+	f.close()
+}
+
+// reset closes c so that its peer sees an error, not a clean end that makes cut-off data look complete.
+// shortcut: Tailscale's conns can't, so an upload an app aborts still looks finished to a tailnet server.
+func reset(c net.Conn) {
+	if l, ok := c.(interface{ SetLinger(int) error }); ok {
+		l.SetLinger(0)
+	}
+	c.Close()
+}

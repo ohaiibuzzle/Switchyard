@@ -150,7 +150,7 @@ func upstreamDial(s *state, uid int, dst netip.AddrPort) (net.Conn, string, erro
 		return c, rt, err
 	}
 	if wg := viaWG(s, uid, dst); wg != nil {
-		c, err := wg.dial("tcp", dst)
+		c, err := wg.dial(dst)
 		return c, "wireguard", err
 	}
 	if viaProxy(s, uid, dst) {

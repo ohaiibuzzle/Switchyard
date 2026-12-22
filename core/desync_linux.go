@@ -3,10 +3,13 @@
 package core
 
 import (
+	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -158,17 +161,20 @@ func waitSent(rc syscall.RawConn) {
 	}
 }
 
-// fakeUDP sends byedpi's default decoy, 64 zero bytes, at a TTL meant to reach
-// the DPI box but not the server.
-func fakeUDP(out net.Conn, ttl int) {
-	uc, ok := out.(*net.UDPConn)
+// fakeUDP sends dst byedpi's default decoy, 64 zero bytes, at a TTL meant to reach the DPI box but
+// not the server. The TTL rides on that one packet, since other flows may share the socket.
+func fakeUDP(conn net.PacketConn, dst netip.AddrPort, ttl int) {
+	uc, ok := conn.(*net.UDPConn)
 	if !ok {
 		return
 	}
-	rc, err := uc.SyscallConn()
-	if err != nil || setTTL(rc, ttl) != nil {
-		return
+	oob := make([]byte, unix.CmsgSpace(4))
+	h := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
+	h.Level, h.Type = unix.IPPROTO_IP, unix.IP_TTL
+	if dst.Addr().Is6() {
+		h.Level, h.Type = unix.IPPROTO_IPV6, unix.IPV6_HOPLIMIT
 	}
-	uc.Write(make([]byte, 64))
-	setTTL(rc, -1)
+	h.SetLen(unix.CmsgLen(4))
+	binary.NativeEndian.PutUint32(oob[unix.CmsgLen(0):], uint32(ttl))
+	uc.WriteMsgUDPAddrPort(make([]byte, 64), oob, dst)
 }

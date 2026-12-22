@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -227,15 +228,15 @@ func loopback(t *testing.T, iface string) {
 		t.Fatalf("tcp echo: %q %v", got, err)
 	}
 
-	uc, err := tun.tnet.dialUDP(dst)
+	uc, err := tun.listenUDP(false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer uc.Close()
-	uc.Write([]byte("udp"))
+	uc.WriteTo([]byte("udp"), net.UDPAddrFromAddrPort(dst))
 	uc.SetReadDeadline(time.Now().Add(5 * time.Second))
 	b := make([]byte, 16)
-	if n, err := uc.Read(b); err != nil || string(b[:n]) != "udp" {
+	if n, _, err := uc.ReadFrom(b); err != nil || string(b[:n]) != "udp" {
 		t.Fatalf("udp echo: %q %v", b[:n], err)
 	}
 
@@ -316,7 +317,12 @@ func TestWireGuardLateEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn.Close()
-	if _, err := tun.tnet.dialUDP(netip.MustParseAddrPort("[2001:db8::1]:443")); err == nil {
+	v6, err := tun.listenUDP(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v6.Close()
+	if _, err := v6.WriteTo([]byte("x"), net.UDPAddrFromAddrPort(netip.MustParseAddrPort("[2001:db8::1]:443"))); err == nil {
 		t.Error("a v4-only tunnel must refuse v6")
 	}
 }
@@ -336,9 +342,10 @@ func TestWireGuardCloseUnderLoad(t *testing.T) {
 		}
 		for range 8 {
 			go func() {
-				u, err := tun.tnet.dialUDP(netip.MustParseAddrPort("192.0.2.1:443"))
+				u, err := tun.listenUDP(false)
+				to := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:443"))
 				for b := make([]byte, 1200); err == nil; {
-					_, err = u.Write(b)
+					_, err = u.WriteTo(b, to)
 				}
 			}()
 		}
@@ -422,10 +429,11 @@ func TestWireGuardBrokenConfig(t *testing.T) {
 	}
 	for _, conf := range []string{"", "[Interface]\nnonsense"} {
 		s := load(conf)
-		for _, network := range []string{"tcp", "udp"} {
-			if c, err := viaWG(s, 7, web).dial(network, web); err == nil || c != nil {
-				t.Errorf("%q: %s flow must be refused", conf, network)
-			}
+		if c, err := viaWG(s, 7, web).dial(web); err == nil || c != nil {
+			t.Errorf("%q: tcp flow must be refused", conf)
+		}
+		if c, err := viaWG(s, 7, web).listenUDP(false); err == nil || c != nil {
+			t.Errorf("%q: udp flow must be refused", conf)
 		}
 		if viaWG(s, 8, web) != nil {
 			t.Errorf("%q: an app that isn't routed must go direct", conf)

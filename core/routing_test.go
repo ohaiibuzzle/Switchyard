@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -182,8 +183,8 @@ func TestReconfigureUnderTraffic(t *testing.T) {
 					t.Error("routed flow would go direct")
 					return
 				}
-				if c, err := wg.dial("udp", dst); err == nil {
-					c.Write(make([]byte, 1200))
+				if c, err := wg.listenUDP(false); err == nil {
+					c.WriteTo(make([]byte, 1200), net.UDPAddrFromAddrPort(dst))
 					c.Close()
 				}
 			}

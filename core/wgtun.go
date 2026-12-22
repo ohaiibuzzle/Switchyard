@@ -3,9 +3,11 @@ package core
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"syscall"
+	"time"
 
 	awgtun "github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -78,14 +80,45 @@ func fullAddr(a netip.AddrPort) (tcpip.FullAddress, tcpip.NetworkProtocolNumber)
 	return tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFromSlice(a.Addr().AsSlice()), Port: a.Port()}, proto
 }
 
-func (t *wgTun) dialTCP(ctx context.Context, dst netip.AddrPort) (*gonet.TCPConn, error) {
+func (t *wgTun) dialTCP(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 	fa, proto := fullAddr(dst)
-	return gonet.DialContextTCP(ctx, t.st, fa, proto)
+	c, err := gonet.DialContextTCP(ctx, t.st, fa, proto)
+	if err != nil {
+		return nil, err
+	}
+	return &wgConn{c, t.st}, nil
 }
 
-func (t *wgTun) dialUDP(dst netip.AddrPort) (*gonet.UDPConn, error) {
-	fa, proto := fullAddr(dst)
-	return gonet.DialUDP(t.st, nil, &fa, proto)
+// wgConn adds net.TCPConn's SetLinger to gonet's conn, which hides its endpoint.
+type wgConn struct {
+	*gonet.TCPConn
+	st *stack.Stack
+}
+
+func (c *wgConn) SetLinger(sec int) error {
+	l, lok := c.LocalAddr().(*net.TCPAddr)
+	r, rok := c.RemoteAddr().(*net.TCPAddr)
+	if !lok || !rok {
+		return net.ErrClosed
+	}
+	la, proto := fullAddr(l.AddrPort())
+	ra, _ := fullAddr(r.AddrPort())
+	ep, ok := c.st.FindTransportEndpoint(proto, tcp.ProtocolNumber, stack.TransportEndpointID{
+		LocalAddress: la.Addr, LocalPort: la.Port, RemoteAddress: ra.Addr, RemotePort: ra.Port}, 1).(tcpip.Endpoint)
+	if !ok {
+		return net.ErrClosed
+	}
+	ep.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: sec >= 0, Timeout: time.Duration(sec) * time.Second})
+	return nil
+}
+
+// listenUDP opens a socket that can send to any address of its family.
+func (t *wgTun) listenUDP(v6 bool) (*gonet.UDPConn, error) {
+	proto := ipv4.ProtocolNumber
+	if v6 {
+		proto = ipv6.ProtocolNumber
+	}
+	return gonet.DialUDP(t.st, &tcpip.FullAddress{}, nil, proto)
 }
 
 // Read hands the device the next packet our flows sent.

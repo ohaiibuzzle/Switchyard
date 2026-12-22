@@ -19,6 +19,8 @@ What the app does:
 ```
 core/                 Go engine, bound to Java with gomobile -> app/libs/core.aar (git-ignored)
   tunnel.go           (linux) Start/Reconfigure/Stop, gVisor netstack on the tun fd, TCP/UDP forwarders, DNS serving
+  flows_linux.go      registry of open flows (recheckFlows), per-app caps on lookups and UDP flows, reset
+  udpnat_linux.go     one outgoing UDP socket per app socket and route (joinNAT), replies back to their flow
   routing.go          config JSON -> immutable `state` (newState), per-flow routing, dnsDecision (rule precedence)
   events.go           in-memory activity log (last 2000), IP->domain memory
   wireguard.go        wg-quick parser -> UAPI (incl. AmneziaWG Jc/S/H/I keys), amneziawg-go on its own netstack, WgHandshakeAge
@@ -72,9 +74,11 @@ build-core.sh         rebuilds app/libs/core.aar
 - **Settings to engine:**
   - `Settings.configJson()` produces one JSON string, and Go parses it into an immutable `state`, swapped atomically.
   - Only malformed JSON fails `newState`. A selected part that can't run (DNS, proxy, WireGuard, Tailscale) refuses its own traffic and is listed in `Problems`, which feeds the notices on Home, so a bad setting never costs the rest of the firewall. Nothing after a tunnel swap may return an error.
-  - `Reconfigure` applies changes live; existing flows keep their old decision.
+  - `Reconfigure` applies changes live. `recheckFlows` judges open flows again: newly blocked ones are cut, and swallowed UDP flows are let go once allowed. Open flows keep their route.
   - The WireGuard tunnel is reused when its config text is unchanged, so unrelated toggles don't drop VPN connections.
 - **TCP flows:** the engine dials the destination *before* accepting the app's connection, so a failed dial becomes a clean RST. Desync only touches the client's first flight of data. Socket tricks need a real `*net.TCPConn`/`*net.UDPConn`, so WireGuard and Tailscale flows get a plain write. `desync_linux_test.go` runs in CI; to check it on the Android kernel, `GOOS=android GOARCH=arm64 CGO_ENABLED=0 go test -c`, push it and run it via `adb shell`.
+- **Broken connections stay broken:** a reset or timeout on one side is passed on as a reset (`reset`), so cut-off data never looks complete.
+- **UDP flows:** gVisor gives us one flow per destination, each judged by the firewall, but all flows of an app socket share one outgoing socket (`udpNAT`), so every server sees the same port and direct connections between apps work. Only addresses the app has a flow to can answer. Tailscale UDP still uses a socket per destination.
 - **Logging:**
   - It's off unless `log` is set in the config; then `record()` returns after one atomic load.
   - Kotlin polls `Events(afterSeq)`. Sequence numbers never reset within the process, so a VPN restart doesn't confuse the poller. `Stop()` clears the log.
@@ -93,7 +97,7 @@ build-core.sh         rebuilds app/libs/core.aar
 
 ## Gotchas
 
-- **`fdbased` doesn't close the tun fd;** `Stop()` closes it.
+- **`fdbased` doesn't close the tun fd;** `Stop()` closes it, parking its number on `/dev/null` for 10 seconds because late replies may still be written to it.
 - **Linux-only code:** `tunnel.go` is `//go:build linux` because gVisor's fdbased only builds on Linux. Logic you want to unit-test on macOS goes in untagged files.
 - **gomobile dependency:** `go mod tidy` used to drop `golang.org/x/mobile`. It's now pinned with a `tool` line in `core/go.mod`; keep it.
 - **`AAPT2 Daemon startup failed`:** run `./gradlew --stop` and retry.

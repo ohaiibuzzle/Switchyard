@@ -309,12 +309,16 @@ func startWG(c *wgConfig, resolve func(string) (netip.Addr, error)) (*wgTunnel, 
 	return &wgTunnel{wgConfig: c, dev: dev, tnet: tnet}, nil
 }
 
-func (t *wgTunnel) dial(network string, dst netip.AddrPort) (net.Conn, error) {
+func (t *wgTunnel) listenUDP(v6 bool) (net.PacketConn, error) {
 	if t.err != nil {
 		return nil, t.err
 	}
-	if network == "udp" {
-		return t.tnet.dialUDP(dst)
+	return t.tnet.listenUDP(v6)
+}
+
+func (t *wgTunnel) dial(dst netip.AddrPort) (net.Conn, error) {
+	if t.err != nil {
+		return nil, t.err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

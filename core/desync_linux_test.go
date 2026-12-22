@@ -3,12 +3,15 @@
 package core
 
 import (
-	"bytes"
 	"crypto/tls"
+	"encoding/binary"
 	"io"
 	"net"
 	"os"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Over loopback TTL 1 still arrives, so every method must deliver the stream intact
@@ -51,27 +54,46 @@ func TestSendFirst(t *testing.T) {
 	}
 }
 
+// The decoy goes first and alone carries the low TTL.
 func TestFakeUDP(t *testing.T) {
-	srv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	c, err := net.DialUDP("udp", nil, srv.LocalAddr().(*net.UDPAddr))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	fakeUDP(c, 8)
-	c.Write([]byte("real"))
-	b := make([]byte, 100)
-	n, _ := srv.Read(b)
-	if !bytes.Equal(b[:n], make([]byte, 64)) {
-		t.Errorf("decoy = %x", b[:n])
-	}
-	n, _ = srv.Read(b)
-	if string(b[:n]) != "real" {
-		t.Errorf("real = %q", b[:n])
+	for network, ip := range map[string]string{"udp4": "127.0.0.1", "udp6": "::1"} {
+		srv, err := net.ListenUDP(network, &net.UDPAddr{IP: net.ParseIP(ip)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		rc, _ := srv.SyscallConn()
+		rc.Control(func(fd uintptr) {
+			unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTTL, 1)
+			unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVHOPLIMIT, 1)
+		})
+		c, err := net.ListenUDP(network, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		to := srv.LocalAddr().(*net.UDPAddr).AddrPort()
+		fakeUDP(c, to, 8)
+		c.WriteToUDPAddrPort([]byte("real"), to)
+		read := func() (string, int) {
+			b, oob := make([]byte, 100), make([]byte, 100)
+			srv.SetReadDeadline(time.Now().Add(time.Second))
+			n, on, _, _, err := srv.ReadMsgUDP(b, oob)
+			if err != nil {
+				t.Fatal(network, err)
+			}
+			m, err := unix.ParseSocketControlMessage(oob[:on])
+			if err != nil || len(m) != 1 {
+				t.Fatal(network, m, err)
+			}
+			return string(b[:n]), int(binary.NativeEndian.Uint32(m[0].Data))
+		}
+		if b, ttl := read(); b != string(make([]byte, 64)) || ttl != 8 {
+			t.Errorf("%s decoy = %x, ttl %d", network, b, ttl)
+		}
+		if b, ttl := read(); b != "real" || ttl == 8 {
+			t.Errorf("%s real = %q, ttl %d", network, b, ttl)
+		}
 	}
 }
 
