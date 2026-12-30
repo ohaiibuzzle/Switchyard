@@ -1,9 +1,9 @@
 module snf/core
 
-go 1.27.4
+go 1.27.5
 
 require (
-	github.com/AdguardTeam/dnsproxy v0.87.1
+	github.com/AdguardTeam/dnsproxy v0.87.2
 	github.com/ameshkov/dnsstamps v1.0.3
 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261221
 	github.com/miekg/dns v1.1.74
@@ -12,7 +12,7 @@ require (
 	golang.org/x/sys v0.51.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e
-	tailscale.com v1.106.7
+	tailscale.com v1.106.8
 )
 
 require (
